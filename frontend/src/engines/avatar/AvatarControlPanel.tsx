@@ -70,18 +70,18 @@ export function AvatarControlPanel() {
   const isBusy = validatingFile || avatarLoading;
 
   return (
-    <aside className="pointer-events-auto self-start">
+    <aside className="pointer-events-auto flex max-h-full flex-col self-start">
       <button
         type="button"
         onClick={() => setOpen((prev) => !prev)}
-        className="flex items-center gap-2 rounded-xl border border-cyan-400/30 bg-[#061224]/70 px-3.5 py-2 font-mono text-xs tracking-wider text-cyan-200 backdrop-blur-md transition hover:border-cyan-300/60 hover:text-cyan-50"
+        className="flex shrink-0 items-center gap-2 rounded-xl border border-cyan-400/30 bg-[#061224]/70 px-3.5 py-2 font-mono text-xs tracking-wider text-cyan-200 backdrop-blur-md transition hover:border-cyan-300/60 hover:text-cyan-50"
       >
         <SlidersHorizontal className="h-3.5 w-3.5 text-cyan-400" />
         <span>AVATAR & HOLO</span>
       </button>
 
       {open && (
-        <div className="mt-2.5 max-h-[75vh] w-72 overflow-y-auto rounded-xl border border-cyan-400/25 bg-[#061224]/75 p-4 text-xs text-cyan-100 shadow-[0_0_24px_rgba(0,240,255,0.08)] backdrop-blur-md">
+        <div className="mt-2.5 min-h-0 w-72 overflow-y-auto rounded-xl border border-cyan-400/25 bg-[#061224]/75 p-4 text-xs text-cyan-100 shadow-[0_0_24px_rgba(0,240,255,0.08)] backdrop-blur-md">
           {/* Avatar Switcher */}
           <div className="mb-3">
             <div className="mb-1.5 flex items-center justify-between font-mono text-[11px] uppercase tracking-wider text-cyan-300/80">

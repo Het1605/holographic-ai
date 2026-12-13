@@ -4,7 +4,7 @@ import type { VrmVisemeName } from './LipSyncVisemeDriver';
 let activeEngine: AnimationEngine | null = null;
 
 /**
- * Imperative bridge connecting discrete UI/future-voice test triggers
+ * Imperative bridge connecting discrete UI/VoiceEngine triggers
  * to the active AnimationEngine without introducing React re-renders in useFrame.
  */
 export const animationBridge = {
@@ -19,8 +19,18 @@ export const animationBridge = {
   },
   stopAudio(): void {
     activeEngine?.lipSync.stop();
+    activeEngine?.lipSync.setSpeechSynthesisState(false);
   },
   triggerVisemePulse(viseme: VrmVisemeName): void {
     activeEngine?.lipSync.triggerVisemePulse(viseme);
+  },
+  setExternalAnalyser(analyser: AnalyserNode | null, sampleRate = 48000): void {
+    activeEngine?.lipSync.setExternalAnalyser(analyser, sampleRate);
+  },
+  setSpeechSynthesisState(active: boolean, paused = false, rate = 1.0): void {
+    activeEngine?.lipSync.setSpeechSynthesisState(active, paused, rate);
+  },
+  triggerWordBoundaryViseme(word: string, rate = 1.0): void {
+    activeEngine?.lipSync.triggerWordBoundaryViseme(word, rate);
   },
 };

@@ -7,9 +7,18 @@ import {
   type AvatarAppearanceSettings,
   type AvatarModelEntry,
 } from '@/engines/avatar/avatarCatalog';
+import {
+  DEFAULT_VOICE_SETTINGS,
+  type MicPermissionState,
+  type TtsPlaybackStatus,
+  type VadStatus,
+  type VoiceOption,
+  type VoiceSettings,
+} from '@/engines/voice/voiceTypes';
 import type { AvatarFsmState, DisplayProfile } from '@/types/events';
 
 const APPEARANCE_STORAGE_KEY = 'holo_ai_avatar_appearance_v1';
+const VOICE_STORAGE_KEY = 'holo_ai_voice_settings_v1';
 
 function loadPersistedAppearance(): AvatarAppearanceSettings {
   if (typeof window === 'undefined') {
@@ -68,6 +77,64 @@ function saveAppearance(settings: AvatarAppearanceSettings): void {
   }
 }
 
+function loadPersistedVoiceSettings(): VoiceSettings {
+  if (typeof window === 'undefined') {
+    return DEFAULT_VOICE_SETTINGS;
+  }
+
+  try {
+    const raw = window.localStorage.getItem(VOICE_STORAGE_KEY);
+    if (!raw) return DEFAULT_VOICE_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<VoiceSettings>;
+    return {
+      ttsProvider:
+        parsed.ttsProvider === 'browser' || parsed.ttsProvider === 'kokoro'
+          ? parsed.ttsProvider
+          : DEFAULT_VOICE_SETTINGS.ttsProvider,
+      selectedVoiceId:
+        typeof parsed.selectedVoiceId === 'string'
+          ? parsed.selectedVoiceId
+          : DEFAULT_VOICE_SETTINGS.selectedVoiceId,
+      rate:
+        typeof parsed.rate === 'number'
+          ? Math.min(2, Math.max(0.5, parsed.rate))
+          : DEFAULT_VOICE_SETTINGS.rate,
+      pitch:
+        typeof parsed.pitch === 'number'
+          ? Math.min(2, Math.max(0.5, parsed.pitch))
+          : DEFAULT_VOICE_SETTINGS.pitch,
+      volume:
+        typeof parsed.volume === 'number'
+          ? Math.min(1, Math.max(0, parsed.volume))
+          : DEFAULT_VOICE_SETTINGS.volume,
+      lang: typeof parsed.lang === 'string' && parsed.lang ? parsed.lang : DEFAULT_VOICE_SETTINGS.lang,
+      vadThreshold:
+        typeof parsed.vadThreshold === 'number'
+          ? Math.min(0.25, Math.max(0.01, parsed.vadThreshold))
+          : DEFAULT_VOICE_SETTINGS.vadThreshold,
+      bargeInEnabled:
+        typeof parsed.bargeInEnabled === 'boolean'
+          ? parsed.bargeInEnabled
+          : DEFAULT_VOICE_SETTINGS.bargeInEnabled,
+      continuousListening:
+        typeof parsed.continuousListening === 'boolean'
+          ? parsed.continuousListening
+          : DEFAULT_VOICE_SETTINGS.continuousListening,
+    };
+  } catch {
+    return DEFAULT_VOICE_SETTINGS;
+  }
+}
+
+function saveVoiceSettings(settings: VoiceSettings): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(VOICE_STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage errors gracefully
+  }
+}
+
 export interface LoadedAvatarInfo {
   id: string;
   specVersion: '0' | '1';
@@ -95,6 +162,19 @@ interface HoloState {
   avatarError: string | null;
   loadedAvatarInfo: LoadedAvatarInfo | null;
 
+  voiceSettings: VoiceSettings;
+  micActive: boolean;
+  micPermission: MicPermissionState;
+  vadStatus: VadStatus;
+  ttsStatus: TtsPlaybackStatus;
+  kokoroReady: boolean;
+  activeTtsProviderId: string;
+  availableVoices: VoiceOption[];
+  interimTranscript: string;
+  finalTranscript: string;
+  voiceError: string | null;
+  voiceNotice: string | null;
+
   setBackendStatus: (connected: boolean, aiProvider: string) => void;
   setDisplayProfile: (profile: DisplayProfile) => void;
   setAvatarState: (state: AvatarFsmState) => void;
@@ -115,6 +195,22 @@ interface HoloState {
     error?: string | null;
     loadedInfo?: LoadedAvatarInfo | null;
   }) => void;
+
+  updateVoiceSettings: (patch: Partial<VoiceSettings>) => void;
+  resetVoiceSettings: () => void;
+  setVoiceRuntimeState: (patch: {
+    micActive?: boolean;
+    micPermission?: MicPermissionState;
+    vadStatus?: VadStatus;
+    ttsStatus?: TtsPlaybackStatus;
+    kokoroReady?: boolean;
+    activeTtsProviderId?: string;
+    availableVoices?: VoiceOption[];
+    interimTranscript?: string;
+    finalTranscript?: string;
+    voiceError?: string | null;
+    voiceNotice?: string | null;
+  }) => void;
 }
 
 export const useHoloStore = create<HoloState>((set) => ({
@@ -127,7 +223,7 @@ export const useHoloStore = create<HoloState>((set) => ({
   springBonesEnabled: true,
   sampleAudioPlaying: false,
   animationCapabilities: null,
-  lastResponseText: 'HOLO AI Stage Initialized — Milestone 3 Animation Engine Ready.',
+  lastResponseText: 'HOLO AI Stage Initialized — Milestone 4 Voice Engine Ready.',
 
   customAvatars: [],
   avatarAppearance: loadPersistedAppearance(),
@@ -135,6 +231,19 @@ export const useHoloStore = create<HoloState>((set) => ({
   avatarLoadProgress: 0,
   avatarError: null,
   loadedAvatarInfo: null,
+
+  voiceSettings: loadPersistedVoiceSettings(),
+  micActive: false,
+  micPermission: 'unknown',
+  vadStatus: 'inactive',
+  ttsStatus: 'idle',
+  kokoroReady: false,
+  activeTtsProviderId: 'browser-speech-synthesis',
+  availableVoices: [],
+  interimTranscript: '',
+  finalTranscript: '',
+  voiceError: null,
+  voiceNotice: null,
 
   setBackendStatus: (backendConnected, aiProvider) => set({ backendConnected, aiProvider }),
   setDisplayProfile: (displayProfile) => set({ displayProfile }),
@@ -214,4 +323,19 @@ export const useHoloStore = create<HoloState>((set) => ({
       avatarError: error !== undefined ? error : state.avatarError,
       loadedAvatarInfo: loadedInfo !== undefined ? loadedInfo : state.loadedAvatarInfo,
     })),
+
+  updateVoiceSettings: (patch) =>
+    set((state) => {
+      const next: VoiceSettings = { ...state.voiceSettings, ...patch };
+      saveVoiceSettings(next);
+      return { voiceSettings: next };
+    }),
+
+  resetVoiceSettings: () =>
+    set(() => {
+      saveVoiceSettings(DEFAULT_VOICE_SETTINGS);
+      return { voiceSettings: DEFAULT_VOICE_SETTINGS };
+    }),
+
+  setVoiceRuntimeState: (patch) => set((state) => ({ ...state, ...patch })),
 }));

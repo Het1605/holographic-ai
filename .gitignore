@@ -15,6 +15,7 @@ __pycache__/
 backend/.env
 frontend/.env
 data/
+backend/models/
 *.db
 *.db-wal
 *.db-shm

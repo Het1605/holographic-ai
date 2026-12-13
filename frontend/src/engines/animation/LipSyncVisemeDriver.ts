@@ -15,6 +15,28 @@ export interface VisemeWeights {
 const MAX_SUMMED_VISEME_WEIGHT = 0.85;
 
 /**
+ * Extracts a short sequence of VRM mouth visemes from spoken word text
+ * for smooth speechSynthesis boundary lip-sync.
+ */
+export function extractVisemesFromWord(word: string): VrmVisemeName[] {
+  const lower = word.toLowerCase();
+  const result: VrmVisemeName[] = [];
+  for (let i = 0; i < lower.length && result.length < 3; i += 1) {
+    const ch = lower[i];
+    let v: VrmVisemeName | null = null;
+    if (ch === 'a') v = 'aa';
+    else if (ch === 'e') v = 'ee';
+    else if (ch === 'i' || ch === 'y') v = 'ih';
+    else if (ch === 'o') v = 'oh';
+    else if (ch === 'u' || ch === 'w') v = 'ou';
+    if (v && result[result.length - 1] !== v) {
+      result.push(v);
+    }
+  }
+  return result.length > 0 ? result : ['aa'];
+}
+
+/**
  * Normalizes and clamps viseme weights so combined mouth morph targets
  * never exceed safe deformation limits (prevents jaw/lip clipping).
  */
@@ -53,6 +75,18 @@ export class LipSyncVisemeDriver {
   private pulseViseme: VrmVisemeName | null = null;
   private pulseRemaining = 0;
   private isPlayingAudio = false;
+  private externalAnalyser: AnalyserNode | null = null;
+  private externalSampleRate = 48000;
+  private externalFreqData: Uint8Array<ArrayBuffer> | null = null;
+
+  private synthActive = false;
+  private synthPaused = false;
+  private synthRate = 1.0;
+  private synthClock = 0;
+  private synthWordSeq: VrmVisemeName[] = ['aa'];
+  private synthWordTimer = 0;
+  private synthWordDuration = 0.25;
+
   private onPlaybackStateChange?: (playing: boolean) => void;
 
   setOnPlaybackStateChange(cb?: (playing: boolean) => void): void {
@@ -190,6 +224,38 @@ export class LipSyncVisemeDriver {
     this.onPlaybackStateChange?.(true);
   }
 
+  /**
+   * Binds an external AudioOutputService AnalyserNode for FFT-driven lip-sync.
+   */
+  setExternalAnalyser(analyser: AnalyserNode | null, sampleRate = 48000): void {
+    this.externalAnalyser = analyser;
+    this.externalSampleRate = sampleRate;
+    this.externalFreqData = analyser
+      ? new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount))
+      : null;
+  }
+
+  /**
+   * Drives organic syllable lip-sync during browser SpeechSynthesis playback
+   * (which cannot expose an AnalyserNode stream in browsers).
+   */
+  setSpeechSynthesisState(active: boolean, paused = false, rate = 1.0): void {
+    this.synthActive = active;
+    this.synthPaused = paused;
+    this.synthRate = Math.max(0.5, Math.min(2.0, rate));
+    if (!active) {
+      this.synthWordTimer = 0;
+      this.synthClock = 0;
+    }
+  }
+
+  triggerWordBoundaryViseme(word: string, rate = 1.0): void {
+    this.synthRate = Math.max(0.5, Math.min(2.0, rate));
+    this.synthWordSeq = extractVisemesFromWord(word);
+    this.synthWordDuration = Math.max(0.14, Math.min(0.42, (0.12 + word.length * 0.032) / this.synthRate));
+    this.synthWordTimer = this.synthWordDuration;
+  }
+
   stop(): void {
     if (this.activeSource) {
       try {
@@ -255,53 +321,85 @@ export class LipSyncVisemeDriver {
       if (this.pulseRemaining === 0) {
         this.pulseViseme = null;
       }
-    } else if (this.isPlayingAudio && this.analyser && this.freqData && this.audioCtx) {
-      this.analyser.getByteFrequencyData(this.freqData);
+    } else {
+      const activeAnalyser = this.externalAnalyser ?? (this.isPlayingAudio ? this.analyser : null);
+      const activeFreqData =
+        this.externalAnalyser && this.externalFreqData
+          ? this.externalFreqData
+          : this.isPlayingAudio
+            ? this.freqData
+            : null;
+      const sampleRate = this.externalAnalyser
+        ? this.externalSampleRate
+        : (this.audioCtx?.sampleRate ?? 48000);
 
-      const nyquist = this.audioCtx.sampleRate / 2;
-      const binHz = nyquist / this.freqData.length;
+      if (activeAnalyser && activeFreqData) {
+        activeAnalyser.getByteFrequencyData(activeFreqData);
 
-      let lowEnergy = 0;
-      let lowCount = 0;
-      let midEnergy = 0;
-      let midCount = 0;
-      let highEnergy = 0;
-      let highCount = 0;
+        const nyquist = sampleRate / 2;
+        const binHz = nyquist / activeFreqData.length;
 
-      for (let i = 1; i < this.freqData.length; i += 1) {
-        const hz = i * binHz;
-        const val = this.freqData[i] / 255;
-        if (hz >= 180 && hz < 650) {
-          lowEnergy += val;
-          lowCount += 1;
-        } else if (hz >= 650 && hz < 1550) {
-          midEnergy += val;
-          midCount += 1;
-        } else if (hz >= 1550 && hz < 3400) {
-          highEnergy += val;
-          highCount += 1;
+        let lowEnergy = 0;
+        let lowCount = 0;
+        let midEnergy = 0;
+        let midCount = 0;
+        let highEnergy = 0;
+        let highCount = 0;
+
+        for (let i = 1; i < activeFreqData.length; i += 1) {
+          const hz = i * binHz;
+          const val = activeFreqData[i] / 255;
+          if (hz >= 180 && hz < 650) {
+            lowEnergy += val;
+            lowCount += 1;
+          } else if (hz >= 650 && hz < 1550) {
+            midEnergy += val;
+            midCount += 1;
+          } else if (hz >= 1550 && hz < 3400) {
+            highEnergy += val;
+            highCount += 1;
+          }
         }
-      }
 
-      const lowAvg = lowCount > 0 ? lowEnergy / lowCount : 0;
-      const midAvg = midCount > 0 ? midEnergy / midCount : 0;
-      const highAvg = highCount > 0 ? highEnergy / highCount : 0;
-      const total = lowAvg * 0.35 + midAvg * 0.4 + highAvg * 0.25;
+        const lowAvg = lowCount > 0 ? lowEnergy / lowCount : 0;
+        const midAvg = midCount > 0 ? midEnergy / midCount : 0;
+        const highAvg = highCount > 0 ? highEnergy / highCount : 0;
+        const total = lowAvg * 0.35 + midAvg * 0.4 + highAvg * 0.25;
 
-      // Noise gate keeps mouth naturally closed during silence/pauses
-      if (total > 0.055) {
-        const gain = Math.min(1.0, (total - 0.055) * 3.1);
-        const bandSum = lowAvg + midAvg + highAvg + 0.0001;
-        const lowShare = lowAvg / bandSum;
-        const midShare = midAvg / bandSum;
-        const highShare = highAvg / bandSum;
+        // Noise gate keeps mouth naturally closed during silence/pauses
+        if (total > 0.055) {
+          const gain = Math.min(1.0, (total - 0.055) * 3.1);
+          const bandSum = lowAvg + midAvg + highAvg + 0.0001;
+          const lowShare = lowAvg / bandSum;
+          const midShare = midAvg / bandSum;
+          const highShare = highAvg / bandSum;
 
-        // Map spectral formant balance across VRM 5-vowel visemes
-        this.targetWeights.aa = gain * (midShare * 1.15);
-        this.targetWeights.oh = gain * (lowShare * 0.72 + midShare * 0.35);
-        this.targetWeights.ou = gain * (lowShare * 0.78);
-        this.targetWeights.ee = gain * (highShare * 0.95);
-        this.targetWeights.ih = gain * (highShare * 0.65 + midShare * 0.25);
+          // Map spectral formant balance across VRM 5-vowel visemes
+          this.targetWeights.aa = gain * (midShare * 1.15);
+          this.targetWeights.oh = gain * (lowShare * 0.72 + midShare * 0.35);
+          this.targetWeights.ou = gain * (lowShare * 0.78);
+          this.targetWeights.ee = gain * (highShare * 0.95);
+          this.targetWeights.ih = gain * (highShare * 0.65 + midShare * 0.25);
+        }
+      } else if (this.synthActive && !this.synthPaused) {
+        this.synthClock += delta * this.synthRate;
+        if (this.synthWordTimer > 0) {
+          this.synthWordTimer = Math.max(0, this.synthWordTimer - delta);
+          const progress = 1 - this.synthWordTimer / Math.max(0.05, this.synthWordDuration);
+          const idx = Math.min(
+            this.synthWordSeq.length - 1,
+            Math.floor(progress * this.synthWordSeq.length),
+          );
+          const viseme = this.synthWordSeq[idx];
+          const syllableWave = Math.sin(progress * Math.PI);
+          this.targetWeights[viseme] = 0.28 + syllableWave * 0.42;
+        } else {
+          // Gentle cadence fallback for browsers/voices that omit word boundary events
+          const pulse = Math.max(0, Math.sin(this.synthClock * 11.5));
+          const cycleIdx = Math.floor(this.synthClock * 3.2) % VRM_VISEMES.length;
+          const fallbackViseme = VRM_VISEMES[cycleIdx];
+          this.targetWeights[fallbackViseme] = pulse * 0.46;
+        }
       }
     }
 
