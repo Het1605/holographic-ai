@@ -1,0 +1,19 @@
+@import "tailwindcss";
+
+:root {
+  --holo-bg-void: #040811;
+  --holo-cyan-primary: #00f0ff;
+  --holo-blue-deep: #0077ff;
+  --holo-panel-glass: rgba(6, 18, 36, 0.58);
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--holo-bg-void);
+}
