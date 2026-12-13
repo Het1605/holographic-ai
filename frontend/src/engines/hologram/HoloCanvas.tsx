@@ -1,8 +1,9 @@
+import * as THREE from 'three';
 import { Canvas } from '@react-three/fiber';
-import { OrbitControls } from '@react-three/drei';
 import { Bloom, EffectComposer } from '@react-three/postprocessing';
 import { useHoloStore } from '@/store/holoStore';
 import { DISPLAY_PROFILES } from './displayProfiles';
+import { HoloCameraRig } from './HoloCameraRig';
 import { HoloEnvironment } from './HoloEnvironment';
 
 export function HoloCanvas() {
@@ -13,26 +14,25 @@ export function HoloCanvas() {
     <div className="absolute inset-0">
       <Canvas
         dpr={[1, 2]}
-        camera={{ position: [0, 0.75, 4.2], fov: 42 }}
-        gl={{ antialias: true, powerPreference: 'high-performance' }}
+        camera={{ position: [0, 0.82, 4.15], fov: 40, near: 0.1, far: 30 }}
+        gl={{
+          antialias: false,
+          powerPreference: 'high-performance',
+          toneMapping: THREE.ACESFilmicToneMapping,
+          toneMappingExposure: 1.05,
+        }}
       >
         <color attach="background" args={[profile.backgroundHex]} />
-        <fog attach="fog" args={[profile.backgroundHex, 5, 14]} />
+        <fogExp2 attach="fog" args={[profile.backgroundHex, 0.085]} />
 
         <HoloEnvironment />
+        <HoloCameraRig />
 
-        <OrbitControls
-          enablePan={false}
-          minDistance={2.4}
-          maxDistance={7.0}
-          maxPolarAngle={Math.PI * 0.58}
-        />
-
-        <EffectComposer multisampling={0}>
+        <EffectComposer multisampling={4}>
           <Bloom
             intensity={profile.bloomIntensity}
-            luminanceThreshold={0.8}
-            luminanceSmoothing={0.2}
+            luminanceThreshold={0.78}
+            luminanceSmoothing={0.22}
             mipmapBlur
           />
         </EffectComposer>
