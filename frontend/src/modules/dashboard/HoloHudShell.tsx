@@ -1,3 +1,4 @@
+import { AvatarControlPanel } from '@/engines/avatar/AvatarControlPanel';
 import { useHoloStore } from '@/store/holoStore';
 
 export function HoloHudShell() {
@@ -13,7 +14,7 @@ export function HoloHudShell() {
         <div className="flex items-center gap-3">
           <span className="inline-block h-2.5 w-2.5 rounded-full bg-cyan-400 shadow-[0_0_10px_#00f0ff]" />
           <span className="font-mono text-sm font-semibold tracking-widest text-cyan-200">
-            HOLO AI // M1 STAGE
+            HOLO AI // M2 AVATAR
           </span>
         </div>
 
@@ -28,6 +29,11 @@ export function HoloHudShell() {
           <span>PROFILE: {displayProfile}</span>
         </div>
       </header>
+
+      {/* Left-docked M2 Avatar & Appearance Controls (leaves center 3D stage clear) */}
+      <div className="my-auto flex items-start">
+        <AvatarControlPanel />
+      </div>
 
       {/* Bottom HUD Status Strip */}
       <footer className="pointer-events-auto mx-auto w-full max-w-2xl rounded-xl border border-cyan-400/25 bg-[#061224]/65 px-4 py-3 text-center backdrop-blur-md">

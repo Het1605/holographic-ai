@@ -1,5 +1,78 @@
 import { create } from 'zustand';
+import {
+  AVATAR_CATALOG,
+  DEFAULT_AVATAR_APPEARANCE,
+  type AvatarAppearanceSettings,
+  type AvatarModelEntry,
+} from '@/engines/avatar/avatarCatalog';
 import type { AvatarFsmState, DisplayProfile } from '@/types/events';
+
+const APPEARANCE_STORAGE_KEY = 'holo_ai_avatar_appearance_v1';
+
+function loadPersistedAppearance(): AvatarAppearanceSettings {
+  if (typeof window === 'undefined') {
+    return DEFAULT_AVATAR_APPEARANCE;
+  }
+
+  try {
+    const raw = window.localStorage.getItem(APPEARANCE_STORAGE_KEY);
+    if (!raw) return DEFAULT_AVATAR_APPEARANCE;
+
+    const parsed = JSON.parse(raw) as Partial<AvatarAppearanceSettings>;
+    const validAvatar = AVATAR_CATALOG.some((a) => a.id === parsed.selectedAvatarId)
+      ? (parsed.selectedAvatarId as string)
+      : DEFAULT_AVATAR_APPEARANCE.selectedAvatarId;
+
+    return {
+      selectedAvatarId: validAvatar,
+      holoOpacity:
+        typeof parsed.holoOpacity === 'number'
+          ? Math.min(1, Math.max(0.35, parsed.holoOpacity))
+          : DEFAULT_AVATAR_APPEARANCE.holoOpacity,
+      holoTintHex:
+        typeof parsed.holoTintHex === 'string' && /^#[0-9a-fA-F]{6}$/.test(parsed.holoTintHex)
+          ? parsed.holoTintHex
+          : DEFAULT_AVATAR_APPEARANCE.holoTintHex,
+      rimIntensity:
+        typeof parsed.rimIntensity === 'number'
+          ? Math.min(2, Math.max(0, parsed.rimIntensity))
+          : DEFAULT_AVATAR_APPEARANCE.rimIntensity,
+      scanlineIntensity:
+        typeof parsed.scanlineIntensity === 'number'
+          ? Math.min(1, Math.max(0, parsed.scanlineIntensity))
+          : DEFAULT_AVATAR_APPEARANCE.scanlineIntensity,
+      accessories: {
+        hairVisible:
+          typeof parsed.accessories?.hairVisible === 'boolean'
+            ? parsed.accessories.hairVisible
+            : DEFAULT_AVATAR_APPEARANCE.accessories.hairVisible,
+        outfitAccent:
+          typeof parsed.accessories?.outfitAccent === 'boolean'
+            ? parsed.accessories.outfitAccent
+            : DEFAULT_AVATAR_APPEARANCE.accessories.outfitAccent,
+      },
+    };
+  } catch {
+    return DEFAULT_AVATAR_APPEARANCE;
+  }
+}
+
+function saveAppearance(settings: AvatarAppearanceSettings): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage quota/private mode errors gracefully
+  }
+}
+
+export interface LoadedAvatarInfo {
+  id: string;
+  specVersion: '0' | '1';
+  meshCount: number;
+  hasHumanoid: boolean;
+  expressionCount: number;
+}
 
 interface HoloState {
   backendConnected: boolean;
@@ -7,20 +80,115 @@ interface HoloState {
   displayProfile: DisplayProfile;
   avatarState: AvatarFsmState;
   lastResponseText: string;
+
+  customAvatars: AvatarModelEntry[];
+  avatarAppearance: AvatarAppearanceSettings;
+  avatarLoading: boolean;
+  avatarLoadProgress: number;
+  avatarError: string | null;
+  loadedAvatarInfo: LoadedAvatarInfo | null;
+
   setBackendStatus: (connected: boolean, aiProvider: string) => void;
   setDisplayProfile: (profile: DisplayProfile) => void;
   setAvatarState: (state: AvatarFsmState) => void;
   setLastResponseText: (text: string) => void;
+
+  updateAvatarAppearance: (patch: Partial<AvatarAppearanceSettings>) => void;
+  resetAvatarAppearance: () => void;
+  addCustomAvatar: (entry: AvatarModelEntry) => void;
+  removeCustomAvatar: (id: string) => void;
+  clearAvatarError: () => void;
+  setAvatarLoadState: (state: {
+    loading: boolean;
+    progress?: number;
+    error?: string | null;
+    loadedInfo?: LoadedAvatarInfo | null;
+  }) => void;
 }
 
 export const useHoloStore = create<HoloState>((set) => ({
   backendConnected: false,
   aiProvider: 'mock',
   displayProfile: 'STANDARD_2D',
-  avatarState: 'BOOTING',
-  lastResponseText: 'HOLO AI Stage Initialized — Milestone 1 Scaffold Ready.',
+  avatarState: 'IDLE',
+  lastResponseText: 'HOLO AI Stage Initialized — Milestone 2 VRM Avatar Ready.',
+
+  customAvatars: [],
+  avatarAppearance: loadPersistedAppearance(),
+  avatarLoading: false,
+  avatarLoadProgress: 0,
+  avatarError: null,
+  loadedAvatarInfo: null,
+
   setBackendStatus: (backendConnected, aiProvider) => set({ backendConnected, aiProvider }),
   setDisplayProfile: (displayProfile) => set({ displayProfile }),
   setAvatarState: (avatarState) => set({ avatarState }),
   setLastResponseText: (lastResponseText) => set({ lastResponseText }),
+
+  updateAvatarAppearance: (patch) =>
+    set((state) => {
+      const next: AvatarAppearanceSettings = {
+        ...state.avatarAppearance,
+        ...patch,
+        accessories: {
+          ...state.avatarAppearance.accessories,
+          ...patch.accessories,
+        },
+      };
+      // Persist only bundled avatar selection; custom blob URLs do not survive reloads
+      const persistable: AvatarAppearanceSettings = {
+        ...next,
+        selectedAvatarId: AVATAR_CATALOG.some((a) => a.id === next.selectedAvatarId)
+          ? next.selectedAvatarId
+          : state.avatarAppearance.selectedAvatarId,
+      };
+      saveAppearance(persistable);
+      return { avatarAppearance: next };
+    }),
+
+  resetAvatarAppearance: () =>
+    set(() => {
+      saveAppearance(DEFAULT_AVATAR_APPEARANCE);
+      return { avatarAppearance: DEFAULT_AVATAR_APPEARANCE };
+    }),
+
+  addCustomAvatar: (entry) =>
+    set((state) => ({
+      customAvatars: [...state.customAvatars, entry],
+      avatarError: null,
+      avatarAppearance: {
+        ...state.avatarAppearance,
+        selectedAvatarId: entry.id,
+      },
+    })),
+
+  removeCustomAvatar: (id) =>
+    set((state) => {
+      const target = state.customAvatars.find((a) => a.id === id);
+      if (target?.modelUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(target.modelUrl);
+      }
+      const nextCustom = state.customAvatars.filter((a) => a.id !== id);
+      const wasActive = state.avatarAppearance.selectedAvatarId === id;
+      const nextAppearance = wasActive
+        ? { ...state.avatarAppearance, selectedAvatarId: AVATAR_CATALOG[0].id }
+        : state.avatarAppearance;
+      if (wasActive) {
+        saveAppearance(nextAppearance);
+      }
+      return {
+        customAvatars: nextCustom,
+        avatarAppearance: nextAppearance,
+      };
+    }),
+
+  clearAvatarError: () => set({ avatarError: null }),
+
+  setAvatarLoadState: ({ loading, progress, error, loadedInfo }) =>
+    set((state) => ({
+      avatarLoading: loading,
+      avatarLoadProgress: progress ?? state.avatarLoadProgress,
+      avatarError: error !== undefined ? error : state.avatarError,
+      loadedAvatarInfo: loadedInfo !== undefined ? loadedInfo : state.loadedAvatarInfo,
+    })),
 }));
