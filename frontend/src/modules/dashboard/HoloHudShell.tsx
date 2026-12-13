@@ -1,3 +1,4 @@
+import { AnimationLabPanel } from '@/engines/animation/AnimationLabPanel';
 import { AvatarControlPanel } from '@/engines/avatar/AvatarControlPanel';
 import { useHoloStore } from '@/store/holoStore';
 
@@ -5,6 +6,7 @@ export function HoloHudShell() {
   const backendConnected = useHoloStore((s) => s.backendConnected);
   const aiProvider = useHoloStore((s) => s.aiProvider);
   const displayProfile = useHoloStore((s) => s.displayProfile);
+  const avatarState = useHoloStore((s) => s.avatarState);
   const lastResponseText = useHoloStore((s) => s.lastResponseText);
 
   return (
@@ -14,11 +16,14 @@ export function HoloHudShell() {
         <div className="flex items-center gap-3">
           <span className="inline-block h-2.5 w-2.5 rounded-full bg-cyan-400 shadow-[0_0_10px_#00f0ff]" />
           <span className="font-mono text-sm font-semibold tracking-widest text-cyan-200">
-            HOLO AI // M2 AVATAR
+            HOLO AI // M3 ANIMATION
           </span>
         </div>
 
         <div className="flex items-center gap-4 font-mono text-xs text-cyan-300/80">
+          <span>
+            STATE: <strong className="text-cyan-200">{avatarState}</strong>
+          </span>
           <span>
             API:{' '}
             <strong className={backendConnected ? 'text-cyan-300' : 'text-amber-300'}>
@@ -30,9 +35,10 @@ export function HoloHudShell() {
         </div>
       </header>
 
-      {/* Left-docked M2 Avatar & Appearance Controls (leaves center 3D stage clear) */}
-      <div className="my-auto flex items-start">
+      {/* Left Avatar Controls + Right M3 Animation Lab (leaves center 3D stage clear) */}
+      <div className="my-auto flex items-start justify-between gap-4">
         <AvatarControlPanel />
+        <AnimationLabPanel />
       </div>
 
       {/* Bottom HUD Status Strip */}

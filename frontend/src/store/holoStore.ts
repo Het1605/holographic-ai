@@ -1,4 +1,6 @@
 import { create } from 'zustand';
+import type { AvatarAnimationCapabilities } from '@/engines/animation/AnimationEngine';
+import type { AvatarExpressionName } from '@/engines/animation/ExpressionController';
 import {
   AVATAR_CATALOG,
   DEFAULT_AVATAR_APPEARANCE,
@@ -79,6 +81,11 @@ interface HoloState {
   aiProvider: string;
   displayProfile: DisplayProfile;
   avatarState: AvatarFsmState;
+  avatarExpression: AvatarExpressionName;
+  expressionIntensity: number;
+  springBonesEnabled: boolean;
+  sampleAudioPlaying: boolean;
+  animationCapabilities: AvatarAnimationCapabilities | null;
   lastResponseText: string;
 
   customAvatars: AvatarModelEntry[];
@@ -91,6 +98,10 @@ interface HoloState {
   setBackendStatus: (connected: boolean, aiProvider: string) => void;
   setDisplayProfile: (profile: DisplayProfile) => void;
   setAvatarState: (state: AvatarFsmState) => void;
+  setAvatarExpression: (expression: AvatarExpressionName, intensity?: number) => void;
+  setSpringBonesEnabled: (enabled: boolean) => void;
+  setSampleAudioPlaying: (playing: boolean) => void;
+  setAnimationCapabilities: (caps: AvatarAnimationCapabilities | null) => void;
   setLastResponseText: (text: string) => void;
 
   updateAvatarAppearance: (patch: Partial<AvatarAppearanceSettings>) => void;
@@ -110,8 +121,13 @@ export const useHoloStore = create<HoloState>((set) => ({
   backendConnected: false,
   aiProvider: 'mock',
   displayProfile: 'STANDARD_2D',
-  avatarState: 'IDLE',
-  lastResponseText: 'HOLO AI Stage Initialized — Milestone 2 VRM Avatar Ready.',
+  avatarState: 'BOOTING',
+  avatarExpression: 'neutral',
+  expressionIntensity: 0.85,
+  springBonesEnabled: true,
+  sampleAudioPlaying: false,
+  animationCapabilities: null,
+  lastResponseText: 'HOLO AI Stage Initialized — Milestone 3 Animation Engine Ready.',
 
   customAvatars: [],
   avatarAppearance: loadPersistedAppearance(),
@@ -123,6 +139,14 @@ export const useHoloStore = create<HoloState>((set) => ({
   setBackendStatus: (backendConnected, aiProvider) => set({ backendConnected, aiProvider }),
   setDisplayProfile: (displayProfile) => set({ displayProfile }),
   setAvatarState: (avatarState) => set({ avatarState }),
+  setAvatarExpression: (avatarExpression, intensity) =>
+    set((state) => ({
+      avatarExpression,
+      expressionIntensity: intensity ?? state.expressionIntensity,
+    })),
+  setSpringBonesEnabled: (springBonesEnabled) => set({ springBonesEnabled }),
+  setSampleAudioPlaying: (sampleAudioPlaying) => set({ sampleAudioPlaying }),
+  setAnimationCapabilities: (animationCapabilities) => set({ animationCapabilities }),
   setLastResponseText: (lastResponseText) => set({ lastResponseText }),
 
   updateAvatarAppearance: (patch) =>
@@ -135,7 +159,6 @@ export const useHoloStore = create<HoloState>((set) => ({
           ...patch.accessories,
         },
       };
-      // Persist only bundled avatar selection; custom blob URLs do not survive reloads
       const persistable: AvatarAppearanceSettings = {
         ...next,
         selectedAvatarId: AVATAR_CATALOG.some((a) => a.id === next.selectedAvatarId)
