@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -5,7 +7,18 @@ from app.api.chat import router as chat_router
 from app.api.health import router as health_router
 from app.api.voice import router as voice_router
 from app.api.ws_session import router as ws_router
+from app.conversation.manager import conversation_manager
 from app.core.config import settings
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Initialize LangGraph SQLite checkpointer on startup and close cleanly on shutdown."""
+    await conversation_manager.startup()
+    try:
+        yield
+    finally:
+        await conversation_manager.aclose()
 
 
 def create_app() -> FastAPI:
@@ -13,7 +26,8 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="HOLO AI Backend",
         version="0.1.0",
-        description="Modular AI orchestrator backend (Milestone 1 scaffold)",
+        description="Modular AI orchestrator backend (Milestone 5 Phase L1)",
+        lifespan=lifespan,
     )
 
     app.add_middleware(
