@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -69,6 +70,65 @@ class StoredMessage:
     intensity: float
     provider: str
     created_at: str
+
+
+@dataclass(slots=True, frozen=True)
+class StoredToolAudit:
+    id: int
+    session_id: str
+    turn_id: str
+    approval_id: str | None
+    execution_id: str
+    call_id: str
+    idempotency_key: str
+    tool_name: str
+    permission_tier: str
+    event_type: str
+    request_hash: str
+    arguments_json: str
+    approval_status: str
+    execution_status: str
+    result_summary: str
+    created_at: str
+
+
+SENSITIVE_KEYS = frozenset(
+    {"token", "secret", "password", "api_key", "apikey", "authorization", "cookie"}
+)
+
+
+def _redact_obj(value: object, depth: int = 0) -> object:
+    if depth > 4:
+        return "[truncated]"
+    if isinstance(value, dict):
+        cleaned: dict[str, object] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if any(bad in key_str.lower() for bad in SENSITIVE_KEYS):
+                cleaned[key_str] = "[REDACTED]"
+            else:
+                cleaned[key_str] = _redact_obj(v, depth + 1)
+        return cleaned
+    if isinstance(value, list):
+        return [_redact_obj(item, depth + 1) for item in value[:20]]
+    if isinstance(value, str) and len(value) > 400:
+        return value[:397] + "..."
+    return value
+
+
+def sanitize_audit_arguments(args: dict[str, object], max_chars: int = 1024) -> str:
+    redacted = _redact_obj(args)
+    dumped = json.dumps(redacted, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    if len(dumped) > max_chars:
+        return dumped[: max_chars - 3] + "..."
+    return dumped
+
+
+def truncate_audit_summary(summary: str, max_chars: int = 512) -> str:
+    clean = summary.strip()
+    if len(clean) > max_chars:
+        return clean[: max_chars - 3] + "..."
+    return clean
 
 
 def _utc_now_iso() -> str:
@@ -144,6 +204,93 @@ class SqliteConversationStore:
 
                 CREATE INDEX IF NOT EXISTS idx_messages_session_id
                     ON messages(session_id, id);
+
+                CREATE TABLE IF NOT EXISTS tool_audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL,
+                    approval_id TEXT,
+                    execution_id TEXT NOT NULL,
+                    call_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    permission_tier TEXT NOT NULL CHECK (
+                        permission_tier IN ('READ_ONLY', 'WORKSPACE_WRITE', 'SIDE_EFFECT')
+                    ),
+                    event_type TEXT NOT NULL CHECK (
+                        event_type IN (
+                            'approval_requested',
+                            'approval_decision',
+                            'execution_attempt',
+                            'execution_result'
+                        )
+                    ),
+                    request_hash TEXT NOT NULL,
+                    arguments_json TEXT NOT NULL,
+                    approval_status TEXT NOT NULL CHECK (
+                        approval_status IN (
+                            'not_required',
+                            'pending',
+                            'approved',
+                            'denied',
+                            'superseded',
+                            'cancelled',
+                            'expired'
+                        )
+                    ),
+                    execution_status TEXT NOT NULL CHECK (
+                        execution_status IN (
+                            'not_started',
+                            'started',
+                            'succeeded',
+                            'failed',
+                            'cancelled',
+                            'uncertain',
+                            'not_executed'
+                        )
+                    ),
+                    result_summary TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_tool_audit_session
+                    ON tool_audit_log(session_id, id);
+
+                CREATE TRIGGER IF NOT EXISTS prevent_tool_audit_update
+                BEFORE UPDATE ON tool_audit_log
+                BEGIN
+                    SELECT RAISE(ABORT, 'tool_audit_log is append-only; UPDATE is prohibited');
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS prevent_tool_audit_delete
+                BEFORE DELETE ON tool_audit_log
+                BEGIN
+                    SELECT RAISE(ABORT, 'tool_audit_log is append-only; DELETE is prohibited');
+                END;
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_tool_audit_unique_exec_attempt
+                    ON tool_audit_log(session_id, turn_id, execution_id)
+                    WHERE event_type = 'execution_attempt';
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_tool_audit_unique_exec_result
+                    ON tool_audit_log(session_id, turn_id, execution_id)
+                    WHERE event_type = 'execution_result';
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_tool_audit_unique_approval_requested
+                    ON tool_audit_log(session_id, approval_id)
+                    WHERE event_type = 'approval_requested' AND approval_id IS NOT NULL;
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_tool_audit_unique_approval_decision
+                    ON tool_audit_log(session_id, approval_id)
+                    WHERE event_type = 'approval_decision' AND approval_id IS NOT NULL;
+
+                CREATE TABLE IF NOT EXISTS session_notes (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    note TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             now = _utc_now_iso()
@@ -203,6 +350,27 @@ class SqliteConversationStore:
             emotion=str(row["emotion"]),
             intensity=float(row["intensity"]),
             provider=str(row["provider"]),
+            created_at=str(row["created_at"]),
+        )
+
+    @staticmethod
+    def _row_to_tool_audit(row: sqlite3.Row) -> StoredToolAudit:
+        return StoredToolAudit(
+            id=int(row["id"]),
+            session_id=str(row["session_id"]),
+            turn_id=str(row["turn_id"]),
+            approval_id=str(row["approval_id"]) if row["approval_id"] is not None else None,
+            execution_id=str(row["execution_id"]),
+            call_id=str(row["call_id"]),
+            idempotency_key=str(row["idempotency_key"]),
+            tool_name=str(row["tool_name"]),
+            permission_tier=str(row["permission_tier"]),
+            event_type=str(row["event_type"]),
+            request_hash=str(row["request_hash"]),
+            arguments_json=str(row["arguments_json"]),
+            approval_status=str(row["approval_status"]),
+            execution_status=str(row["execution_status"]),
+            result_summary=str(row["result_summary"]),
             created_at=str(row["created_at"]),
         )
 
@@ -486,6 +654,245 @@ class SqliteConversationStore:
 
     async def list_messages(self, session_id: str, limit: int = 100) -> list[StoredMessage]:
         return await asyncio.to_thread(self._list_messages_sync, session_id, limit)
+
+    def _append_tool_audit_sync(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        approval_id: str | None,
+        execution_id: str,
+        call_id: str,
+        idempotency_key: str,
+        tool_name: str,
+        permission_tier: str,
+        event_type: str,
+        request_hash: str,
+        arguments: dict[str, object] | None = None,
+        approval_status: str = "not_required",
+        execution_status: str = "not_started",
+        result_summary: str = "",
+    ) -> StoredToolAudit:
+        self._ensure_schema_sync()
+        now = _utc_now_iso()
+        safe_args = sanitize_audit_arguments(arguments or {})
+        safe_summary = truncate_audit_summary(result_summary)
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO tool_audit_log (
+                    session_id, turn_id, approval_id, execution_id, call_id, idempotency_key,
+                    tool_name, permission_tier, event_type, request_hash, arguments_json,
+                    approval_status, execution_status, result_summary, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    turn_id,
+                    approval_id,
+                    execution_id,
+                    call_id,
+                    idempotency_key,
+                    tool_name,
+                    permission_tier,
+                    event_type,
+                    request_hash,
+                    safe_args,
+                    approval_status,
+                    execution_status,
+                    safe_summary,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM tool_audit_log WHERE id = ?",
+                (cur.lastrowid,),
+            ).fetchone()
+        conn.close()
+        return self._row_to_tool_audit(row)
+
+    def _list_tool_audits_sync(
+        self,
+        session_id: str | None = None,
+        limit: int = 100,
+    ) -> list[StoredToolAudit]:
+        self._ensure_schema_sync()
+        with self._connect() as conn:
+            if session_id:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM (
+                        SELECT * FROM tool_audit_log WHERE session_id = ? ORDER BY id DESC LIMIT ?
+                    ) ORDER BY id ASC
+                    """,
+                    (session_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM (
+                        SELECT * FROM tool_audit_log ORDER BY id DESC LIMIT ?
+                    ) ORDER BY id ASC
+                    """,
+                    (limit,),
+                ).fetchall()
+        conn.close()
+        return [self._row_to_tool_audit(r) for r in rows]
+
+    def _reconcile_uncertain_executions_sync(
+        self,
+        session_id: str | None = None,
+    ) -> list[StoredToolAudit]:
+        self._ensure_schema_sync()
+        reconciled: list[StoredToolAudit] = []
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            query = """
+                SELECT a.* FROM tool_audit_log a
+                WHERE a.event_type = 'execution_attempt'
+                  AND a.execution_status = 'started'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM tool_audit_log r
+                      WHERE r.session_id = a.session_id
+                        AND r.turn_id = a.turn_id
+                        AND r.execution_id = a.execution_id
+                        AND r.event_type = 'execution_result'
+                  )
+            """
+            params: tuple[object, ...] = ()
+            if session_id:
+                query += " AND a.session_id = ?"
+                params = (session_id,)
+
+            orphans = conn.execute(query, params).fetchall()
+            for orphan in orphans:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO tool_audit_log (
+                        session_id, turn_id, approval_id, execution_id, call_id, idempotency_key,
+                        tool_name, permission_tier, event_type, request_hash, arguments_json,
+                        approval_status, execution_status, result_summary, created_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, 'execution_result',
+                        ?, ?, ?, 'uncertain', ?, ?
+                    )
+                    """,
+                    (
+                        orphan["session_id"],
+                        orphan["turn_id"],
+                        orphan["approval_id"],
+                        orphan["execution_id"],
+                        orphan["call_id"],
+                        orphan["idempotency_key"],
+                        orphan["tool_name"],
+                        orphan["permission_tier"],
+                        orphan["request_hash"],
+                        orphan["arguments_json"],
+                        orphan["approval_status"],
+                        (
+                            "Process terminated during execution before result completion; "
+                            "not retried."
+                        ),
+                        now,
+                    ),
+                )
+                if cur.lastrowid and cur.rowcount > 0:
+                    row = conn.execute(
+                        "SELECT * FROM tool_audit_log WHERE id = ?",
+                        (cur.lastrowid,),
+                    ).fetchone()
+                    if row:
+                        reconciled.append(self._row_to_tool_audit(row))
+        conn.close()
+        return reconciled
+
+    def _save_session_note_idempotent_sync(
+        self,
+        *,
+        session_id: str,
+        idempotency_key: str,
+        note: str,
+    ) -> tuple[str, bool]:
+        self._ensure_schema_sync()
+        note_id = f"note_{uuid.uuid4().hex[:10]}"
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO session_notes (
+                    id, session_id, idempotency_key, note, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (note_id, session_id, idempotency_key, truncate_audit_summary(note, 500), now),
+            )
+            inserted = cur.rowcount > 0
+            if not inserted:
+                existing = conn.execute(
+                    "SELECT id FROM session_notes WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if existing:
+                    note_id = str(existing["id"])
+        conn.close()
+        return note_id, inserted
+
+    def _list_session_notes_sync(self, session_id: str) -> list[dict[str, str]]:
+        self._ensure_schema_sync()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, session_id, idempotency_key, note, created_at
+                FROM session_notes
+                WHERE session_id = ?
+                ORDER BY created_at ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        conn.close()
+        return [
+            {
+                "id": str(r["id"]),
+                "session_id": str(r["session_id"]),
+                "idempotency_key": str(r["idempotency_key"]),
+                "note": str(r["note"]),
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    async def append_tool_audit(self, **kwargs: object) -> StoredToolAudit:
+        return await asyncio.to_thread(lambda: self._append_tool_audit_sync(**kwargs))
+
+    async def list_tool_audits(
+        self,
+        session_id: str | None = None,
+        limit: int = 100,
+    ) -> list[StoredToolAudit]:
+        return await asyncio.to_thread(self._list_tool_audits_sync, session_id, limit)
+
+    async def reconcile_uncertain_executions(
+        self,
+        session_id: str | None = None,
+    ) -> list[StoredToolAudit]:
+        return await asyncio.to_thread(self._reconcile_uncertain_executions_sync, session_id)
+
+    async def save_session_note_idempotent(
+        self,
+        *,
+        session_id: str,
+        idempotency_key: str,
+        note: str,
+    ) -> tuple[str, bool]:
+        return await asyncio.to_thread(
+            lambda: self._save_session_note_idempotent_sync(
+                session_id=session_id,
+                idempotency_key=idempotency_key,
+                note=note,
+            )
+        )
+
+    async def list_session_notes(self, session_id: str) -> list[dict[str, str]]:
+        return await asyncio.to_thread(self._list_session_notes_sync, session_id)
 
 
 sqlite_store = SqliteConversationStore()

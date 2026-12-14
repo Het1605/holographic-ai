@@ -38,6 +38,8 @@ def clamp_intensity(value: float, default: float = 0.75) -> float:
     """Clamp facial expression intensity to a natural [0.1, 1.0] range."""
     if value != value:  # NaN guard
         return default
+    if 1.0 < value <= 100.0:
+        value = value / 100.0
     return min(1.0, max(0.1, value))
 
 

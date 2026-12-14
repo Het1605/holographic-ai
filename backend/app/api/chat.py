@@ -67,6 +67,25 @@ class MessageDto(BaseModel):
     created_at: str
 
 
+class ToolAuditDto(BaseModel):
+    id: int
+    session_id: str
+    turn_id: str
+    approval_id: str | None
+    execution_id: str
+    call_id: str
+    idempotency_key: str
+    tool_name: str
+    permission_tier: str
+    event_type: str
+    request_hash: str
+    arguments_json: str
+    approval_status: str
+    execution_status: str
+    result_summary: str
+    created_at: str
+
+
 def _persona_to_dto(persona: PersonaConfig) -> PersonaDto:
     return PersonaDto(
         id=persona.id,
@@ -189,3 +208,33 @@ async def delete_session(session_id: str) -> None:
     deleted = await sqlite_store.delete_session(session_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Session not found.")
+
+
+@router.get("/tools/audits", response_model=list[ToolAuditDto])
+async def list_tool_audits(
+    session_id: str | None = None,
+    limit: int = Query(default=100, ge=1, le=300),
+) -> list[ToolAuditDto]:
+    """Read-only view of immutable tool approval and execution audit ledger."""
+    rows = await sqlite_store.list_tool_audits(session_id=session_id, limit=limit)
+    return [
+        ToolAuditDto(
+            id=r.id,
+            session_id=r.session_id,
+            turn_id=r.turn_id,
+            approval_id=r.approval_id,
+            execution_id=r.execution_id,
+            call_id=r.call_id,
+            idempotency_key=r.idempotency_key,
+            tool_name=r.tool_name,
+            permission_tier=r.permission_tier,
+            event_type=r.event_type,
+            request_hash=r.request_hash,
+            arguments_json=r.arguments_json,
+            approval_status=r.approval_status,
+            execution_status=r.execution_status,
+            result_summary=r.result_summary,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]

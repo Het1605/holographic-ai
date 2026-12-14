@@ -10,7 +10,7 @@ class HoloGraphMessage(TypedDict):
 
 class HoloGraphState(TypedDict):
     """
-    Phase L1 primitive-only LangGraph state so checkpoints serialize strictly
+    Phase L1/L2 primitive-only LangGraph state so checkpoints serialize strictly
     with zero pickle fallback or custom class deserialization.
     """
 
@@ -30,3 +30,10 @@ class HoloGraphState(TypedDict):
     reply_text: str
     was_interrupted: bool
     turn_count: NotRequired[int]
+
+    # Phase L2 primitive tool & HITL approval state
+    pending_tool_calls: list[dict[str, object]]
+    pending_approval: dict[str, object] | None
+    tool_results: list[dict[str, object]]
+    approval_decision: str | None
+    tool_iteration: int

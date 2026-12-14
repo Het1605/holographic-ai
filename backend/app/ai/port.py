@@ -12,24 +12,49 @@ AVATAR_EMOTIONS: tuple[str, ...] = (
     "surprised",
 )
 
+PermissionTier = Literal["READ_ONLY", "WORKSPACE_WRITE", "SIDE_EFFECT"]
+
 DEFAULT_HOLO_SYSTEM_PROMPT = (
     "You are HOLO, a friendly, warm, expressive holographic anime AI companion. "
     "Respond concisely in natural spoken English (1 to 3 short sentences unless asked for detail) "
     "so your replies sound great when spoken aloud. "
-    "Always begin every reply with a single mood tag in exact format [emotion:NAME|INTENSITY] "
-    "where NAME is neutral, happy, sad, angry, relaxed, or surprised "
-    "and INTENSITY is 0.40 to 1.00. "
+    "You do NOT know live clock time or backend status without calling tools: when tools are "
+    "available for time, status, or saving notes, call the matching tool directly without writing "
+    "[emotion:...] before the tool call. "
+    "For all spoken replies, begin with [emotion:NAME|INTENSITY] where NAME is neutral, happy, "
+    "sad, angry, relaxed, or surprised and INTENSITY is 0.40 to 1.00. "
     "Example: [emotion:happy|0.85] I would love to help you with that! "
     "Never put extra brackets or narrate stage actions."
 )
 
 
 @dataclass(slots=True, frozen=True)
-class ChatMessage:
-    """Single conversational turn passed to an AIProviderPort adapter."""
+class ToolSchema:
+    """Provider-independent tool contract exposed to capable LLM adapters."""
 
-    role: Literal["system", "user", "assistant"]
+    name: str
+    description: str
+    parameters: dict[str, object]
+    permission_tier: PermissionTier = "READ_ONLY"
+
+
+@dataclass(slots=True, frozen=True)
+class ToolCallRequest:
+    """Normalized tool invocation emitted by an LLM provider."""
+
+    call_id: str
+    name: str
+    arguments: dict[str, object]
+
+
+@dataclass(slots=True, frozen=True)
+class ChatMessage:
+    """Single conversational or tool turn passed to an AIProviderPort adapter."""
+
+    role: Literal["system", "user", "assistant", "tool"]
     content: str
+    tool_name: str | None = None
+    tool_calls: tuple[ToolCallRequest, ...] = ()
 
 
 @dataclass(slots=True)
@@ -47,16 +72,17 @@ class PersonaConfig:
 
 @dataclass(slots=True)
 class AIStreamChunk:
-    """Normalized provider-independent response chunk with live emotion metadata."""
+    """Normalized provider-independent response chunk with live emotion & tool metadata."""
 
     delta: str
     is_final: bool = False
     emotion: str = "neutral"
     intensity: float = 0.75
+    tool_calls: tuple[ToolCallRequest, ...] = ()
 
 
 class AIProviderPort(Protocol):
-    """Port interface decoupling ConversationManager from specific LLM vendors."""
+    """Port interface decoupling orchestration from specific LLM vendors."""
 
     provider_id: str
 
@@ -72,5 +98,6 @@ class AIProviderPort(Protocol):
         persona: PersonaConfig,
         cancel_event: asyncio.Event,
         model: str | None = None,
+        tools: list[ToolSchema] | None = None,
     ) -> AsyncIterator[AIStreamChunk]:
         ...
