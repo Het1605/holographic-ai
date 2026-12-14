@@ -1,42 +1,226 @@
+import asyncio
 import json
+import uuid
+from contextlib import suppress
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from app.ai.mock_provider import MockAIProvider
+from app.ai.registry import ModelUnavailableError
+from app.conversation.manager import conversation_manager
 
 router = APIRouter(tags=["websocket"])
 
 
+def _envelope(msg_type: str, turn_id: str | None, payload: dict[str, object]) -> dict[str, object]:
+    body: dict[str, object] = {
+        "v": 1,
+        "type": msg_type,
+        "ts": datetime.now(UTC).isoformat(),
+        "payload": payload,
+    }
+    if turn_id is not None:
+        body["turn_id"] = turn_id
+    return body
+
+
 @router.websocket("/ws/session")
 async def websocket_session(websocket: WebSocket) -> None:
-    """Milestone 1 WebSocket scaffold streaming mock responses without paid AI APIs."""
+    """
+    Full-duplex M5 session WebSocket supporting:
+    - user.message -> live THINKING / SPEAKING avatar.directive + streamed assistant.token deltas
+    - session.interrupt -> immediate LLM stream cancellation + session.interrupted ack
+    """
     await websocket.accept()
-    provider = MockAIProvider()
+
+    session_id = websocket.query_params.get("session_id") or f"sess_{uuid.uuid4().hex[:10]}"
+    default_persona_id = websocket.query_params.get("persona_id") or "holo-default"
+
+    send_lock = asyncio.Lock()
+    active_task: asyncio.Task[None] | None = None
+    active_cancel: asyncio.Event | None = None
+    active_turn_id: str | None = None
+
+    async def safe_send(msg_type: str, turn_id: str | None, payload: dict[str, object]) -> None:
+        async with send_lock:
+            await websocket.send_json(_envelope(msg_type, turn_id, payload))
+
+    async def cancel_active_turn(reason: str = "ui_cancel") -> None:
+        nonlocal active_task, active_cancel, active_turn_id
+        task = active_task
+        cancel_ev = active_cancel
+        tid = active_turn_id
+        if task is None or task.done():
+            active_task = None
+            active_cancel = None
+            active_turn_id = None
+            return
+        if cancel_ev is not None:
+            cancel_ev.set()
+        try:
+            await asyncio.wait_for(task, timeout=1.5)
+        except TimeoutError:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            if tid is not None:
+                with suppress(Exception):
+                    await safe_send(
+                        "session.interrupted",
+                        tid,
+                        {"turn_id": tid, "reason": reason},
+                    )
+        active_task = None
+        active_cancel = None
+        active_turn_id = None
+
+    async def run_turn_task(
+        turn_id: str,
+        prompt: str,
+        persona_id: str,
+        cancel_ev: asyncio.Event,
+    ) -> None:
+        nonlocal active_task, active_cancel, active_turn_id
+        last_emotion = "neutral"
+        last_intensity = 0.75
+        try:
+            await safe_send(
+                "avatar.directive",
+                turn_id,
+                {"state": "THINKING", "emotion": "neutral", "intensity": 0.5},
+            )
+
+            async for evt in conversation_manager.run_turn(
+                session_id=session_id,
+                turn_id=turn_id,
+                user_text=prompt,
+                cancel_event=cancel_ev,
+                persona_id=persona_id,
+            ):
+                last_emotion = evt.emotion
+                last_intensity = evt.intensity
+
+                if evt.kind == "emotion":
+                    await safe_send(
+                        "avatar.directive",
+                        turn_id,
+                        {
+                            "state": "SPEAKING",
+                            "emotion": evt.emotion,
+                            "intensity": evt.intensity,
+                            "provider": evt.provider,
+                            "used_fallback": evt.used_fallback,
+                        },
+                    )
+                elif evt.kind == "token":
+                    await safe_send(
+                        "assistant.token",
+                        turn_id,
+                        {
+                            "delta": evt.delta,
+                            "is_final": False,
+                            "provider": evt.provider,
+                            "emotion": evt.emotion,
+                            "intensity": evt.intensity,
+                            "used_fallback": evt.used_fallback,
+                        },
+                    )
+                elif evt.kind == "completed":
+                    await safe_send(
+                        "assistant.token",
+                        turn_id,
+                        {
+                            "delta": "",
+                            "is_final": True,
+                            "provider": evt.provider,
+                            "emotion": evt.emotion,
+                            "intensity": evt.intensity,
+                            "used_fallback": evt.used_fallback,
+                        },
+                    )
+                elif evt.kind == "interrupted":
+                    await safe_send(
+                        "session.interrupted",
+                        turn_id,
+                        {"turn_id": turn_id, "reason": "interrupted"},
+                    )
+        except asyncio.CancelledError:
+            raise
+        except ModelUnavailableError as exc:
+            with suppress(Exception):
+                await safe_send(
+                    "error",
+                    turn_id,
+                    {"code": "MODEL_UNAVAILABLE", "message": str(exc), "recoverable": True},
+                )
+                await safe_send(
+                    "avatar.directive",
+                    turn_id,
+                    {"state": "IDLE", "emotion": "sad", "intensity": 0.5},
+                )
+        except Exception as exc:
+            with suppress(Exception):
+                await safe_send(
+                    "error",
+                    turn_id,
+                    {"code": "AI_TURN_ERROR", "message": str(exc), "recoverable": True},
+                )
+                await safe_send(
+                    "avatar.directive",
+                    turn_id,
+                    {"state": "IDLE", "emotion": last_emotion, "intensity": last_intensity},
+                )
+        finally:
+            if active_turn_id == turn_id:
+                active_task = None
+                active_cancel = None
+                active_turn_id = None
+
+    # Warm primary Ollama weights gently in background without blocking socket handshake
+    warmup_task = asyncio.create_task(conversation_manager.warmup_primary())
 
     try:
         while True:
             raw = await websocket.receive_text()
-            data = json.loads(raw)
-            msg_type = data.get("type", "")
-            payload = data.get("payload", {})
-            turn_id = data.get("turn_id", "turn_m1")
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                await safe_send(
+                    "error",
+                    None,
+                    {
+                        "code": "INVALID_JSON",
+                        "message": "Malformed JSON frame.",
+                        "recoverable": True,
+                    },
+                )
+                continue
+
+            msg_type = str(data.get("type", ""))
+            payload = data.get("payload")
+            payload_dict = payload if isinstance(payload, dict) else {}
 
             if msg_type == "user.message":
-                prompt = str(payload.get("text", "")).strip() or "ping"
-                async for chunk in provider.stream_mock_reply(prompt):
-                    await websocket.send_json(
-                        {
-                            "v": 1,
-                            "type": "assistant.token",
-                            "turn_id": turn_id,
-                            "ts": datetime.now(UTC).isoformat(),
-                            "payload": {
-                                "delta": chunk.delta,
-                                "is_final": chunk.is_final,
-                                "provider": provider.provider_id,
-                            },
-                        }
-                    )
+                prompt = str(payload_dict.get("text", "")).strip() or "Hello"
+                persona_id = str(payload_dict.get("persona_id") or default_persona_id)
+                turn_id = str(data.get("turn_id") or f"turn_{uuid.uuid4().hex[:10]}")
+
+                await cancel_active_turn("superseded")
+                cancel_ev = asyncio.Event()
+                active_cancel = cancel_ev
+                active_turn_id = turn_id
+                active_task = asyncio.create_task(
+                    run_turn_task(turn_id, prompt, persona_id, cancel_ev)
+                )
+            elif msg_type == "session.interrupt":
+                reason = str(payload_dict.get("reason") or "ui_cancel")
+                await cancel_active_turn(reason)
+            elif msg_type == "ping":
+                await safe_send("pong", None, {"session_id": session_id})
     except WebSocketDisconnect:
-        return
+        pass
+    finally:
+        warmup_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await warmup_task
+        await cancel_active_turn("disconnect")

@@ -6,6 +6,9 @@ import { useHoloStore } from '@/store/holoStore';
 export function HoloHudShell() {
   const backendConnected = useHoloStore((s) => s.backendConnected);
   const aiProvider = useHoloStore((s) => s.aiProvider);
+  const activeModelName = useHoloStore((s) => s.activeModelName);
+  const ollamaOnline = useHoloStore((s) => s.ollamaOnline);
+  const wsStatus = useHoloStore((s) => s.wsStatus);
   const displayProfile = useHoloStore((s) => s.displayProfile);
   const avatarState = useHoloStore((s) => s.avatarState);
   const micActive = useHoloStore((s) => s.micActive);
@@ -17,7 +20,7 @@ export function HoloHudShell() {
         <div className="flex items-center gap-3">
           <span className="inline-block h-2.5 w-2.5 rounded-full bg-cyan-400 shadow-[0_0_10px_#00f0ff]" />
           <span className="font-mono text-sm font-semibold tracking-widest text-cyan-200">
-            HOLO AI // M4 VOICE
+            HOLO AI // M5 AI BRAIN
           </span>
         </div>
 
@@ -37,7 +40,26 @@ export function HoloHudShell() {
               {backendConnected ? 'ONLINE' : 'OFFLINE'}
             </strong>
           </span>
-          <span>PROVIDER: {aiProvider.toUpperCase()}</span>
+          <span>
+            WS:{' '}
+            <strong className={wsStatus === 'connected' ? 'text-cyan-300' : 'text-cyan-300/60'}>
+              {wsStatus === 'connected' ? 'READY' : wsStatus.toUpperCase()}
+            </strong>
+          </span>
+          <span>
+            BRAIN:{' '}
+            <strong
+              className={
+                aiProvider === 'ollama' && !ollamaOnline ? 'text-rose-300' : 'text-cyan-200'
+              }
+            >
+              {aiProvider === 'ollama'
+                ? ollamaOnline
+                  ? activeModelName.toUpperCase()
+                  : 'OLLAMA OFFLINE'
+                : 'MOCK'}
+            </strong>
+          </span>
           <span>PROFILE: {displayProfile}</span>
         </div>
       </header>

@@ -44,7 +44,11 @@ export class VoiceActivityDetector {
   }
 
   setThreshold(threshold: number): void {
-    this.speechThreshold = Math.min(0.3, Math.max(0.01, threshold));
+    this.speechThreshold = Math.min(0.4, Math.max(0.01, threshold));
+  }
+
+  setMinSpeechMs(ms: number): void {
+    this.minSpeechMs = Math.min(1000, Math.max(40, ms));
   }
 
   setCallbacks(callbacks: VadCallbacks): void {

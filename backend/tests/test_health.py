@@ -9,5 +9,5 @@ def test_health_endpoint() -> None:
     assert response.status_code == 200
     payload = response.json()
     assert payload["status"] == "ok"
-    assert payload["ai_provider"] == "mock"
+    assert payload["ai_provider"] in {"ollama", "mock"}
     assert payload["milestone"] == "M1"

@@ -15,7 +15,13 @@ import {
   type VoiceOption,
   type VoiceSettings,
 } from '@/engines/voice/voiceTypes';
-import type { AvatarFsmState, DisplayProfile } from '@/types/events';
+import type { WsConnectionStatus } from '@/services/wsClient';
+import type {
+  AvatarFsmState,
+  ChatHistoryEntry,
+  DisplayProfile,
+  PersonaProfile,
+} from '@/types/events';
 
 const APPEARANCE_STORAGE_KEY = 'holo_ai_avatar_appearance_v1';
 const VOICE_STORAGE_KEY = 'holo_ai_voice_settings_v1';
@@ -175,6 +181,20 @@ interface HoloState {
   voiceError: string | null;
   voiceNotice: string | null;
 
+  wsStatus: WsConnectionStatus;
+  aiThinking: boolean;
+  aiUsedFallback: boolean;
+  activeModelName: string;
+  ollamaOnline: boolean;
+  ollamaModels: string[];
+  personas: PersonaProfile[];
+  selectedPersonaId: string;
+  streamingReply: string;
+  activeTurnEmotion: AvatarExpressionName;
+  chatMessages: ChatHistoryEntry[];
+  autoSpeakReplies: boolean;
+  autoSendVoiceTranscripts: boolean;
+
   setBackendStatus: (connected: boolean, aiProvider: string) => void;
   setDisplayProfile: (profile: DisplayProfile) => void;
   setAvatarState: (state: AvatarFsmState) => void;
@@ -211,6 +231,23 @@ interface HoloState {
     voiceError?: string | null;
     voiceNotice?: string | null;
   }) => void;
+
+  setAiTurnState: (patch: {
+    wsStatus?: WsConnectionStatus;
+    aiThinking?: boolean;
+    aiUsedFallback?: boolean;
+    activeModelName?: string;
+    ollamaOnline?: boolean;
+    ollamaModels?: string[];
+    personas?: PersonaProfile[];
+    selectedPersonaId?: string;
+    streamingReply?: string;
+    activeTurnEmotion?: AvatarExpressionName;
+    autoSpeakReplies?: boolean;
+    autoSendVoiceTranscripts?: boolean;
+  }) => void;
+  appendChatMessage: (entry: ChatHistoryEntry) => void;
+  clearChatMessages: () => void;
 }
 
 export const useHoloStore = create<HoloState>((set) => ({
@@ -223,7 +260,7 @@ export const useHoloStore = create<HoloState>((set) => ({
   springBonesEnabled: true,
   sampleAudioPlaying: false,
   animationCapabilities: null,
-  lastResponseText: 'HOLO AI Stage Initialized — Milestone 4 Voice Engine Ready.',
+  lastResponseText: 'HOLO AI Stage Initialized — Milestone 5 AI Brain Ready.',
 
   customAvatars: [],
   avatarAppearance: loadPersistedAppearance(),
@@ -244,6 +281,20 @@ export const useHoloStore = create<HoloState>((set) => ({
   finalTranscript: '',
   voiceError: null,
   voiceNotice: null,
+
+  wsStatus: 'disconnected',
+  aiThinking: false,
+  aiUsedFallback: false,
+  activeModelName: 'qwen3.5:latest',
+  ollamaOnline: false,
+  ollamaModels: [],
+  personas: [],
+  selectedPersonaId: 'holo-default',
+  streamingReply: '',
+  activeTurnEmotion: 'neutral',
+  chatMessages: [],
+  autoSpeakReplies: true,
+  autoSendVoiceTranscripts: true,
 
   setBackendStatus: (backendConnected, aiProvider) => set({ backendConnected, aiProvider }),
   setDisplayProfile: (displayProfile) => set({ displayProfile }),
@@ -338,4 +389,13 @@ export const useHoloStore = create<HoloState>((set) => ({
     }),
 
   setVoiceRuntimeState: (patch) => set((state) => ({ ...state, ...patch })),
+
+  setAiTurnState: (patch) => set((state) => ({ ...state, ...patch })),
+
+  appendChatMessage: (entry) =>
+    set((state) => ({
+      chatMessages: [...state.chatMessages.slice(-39), entry],
+    })),
+
+  clearChatMessages: () => set({ chatMessages: [], streamingReply: '' }),
 }));

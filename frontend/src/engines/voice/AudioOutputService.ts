@@ -50,10 +50,11 @@ export class AudioOutputService {
 
       this.analyser = this.audioCtx.createAnalyser();
       this.analyser.fftSize = 512;
-      this.analyser.smoothingTimeConstant = 0.65;
+      this.analyser.smoothingTimeConstant = 0.25;
 
-      this.gainNode.connect(this.analyser);
-      this.analyser.connect(this.audioCtx.destination);
+      // Route audio -> analyser -> gain -> destination so FFT lip-sync stays crisp at any volume
+      this.analyser.connect(this.gainNode);
+      this.gainNode.connect(this.audioCtx.destination);
       this.freqData = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
     }
 
@@ -77,14 +78,14 @@ export class AudioOutputService {
 
   async playBuffer(buffer: AudioBuffer): Promise<void> {
     this.stop();
-    const { ctx, gain } = this.ensureContext();
+    const { ctx, analyser } = this.ensureContext();
     if (ctx.state === 'suspended') {
       await ctx.resume();
     }
 
     const source = ctx.createBufferSource();
     source.buffer = buffer;
-    source.connect(gain);
+    source.connect(analyser);
 
     this.activeSource = source;
     this.playing = true;
@@ -107,6 +108,12 @@ export class AudioOutputService {
       };
       source.start();
     });
+  }
+
+  async decodeBlob(blob: Blob): Promise<AudioBuffer> {
+    const { ctx } = this.ensureContext();
+    const arrayBuffer = await blob.arrayBuffer();
+    return ctx.decodeAudioData(arrayBuffer);
   }
 
   async playBlob(blob: Blob): Promise<void> {

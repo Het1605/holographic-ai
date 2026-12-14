@@ -76,6 +76,46 @@ export class BackendKokoroTtsAdapter implements TtsProviderAdapter {
     };
   }
 
+  async synthesizeBlob(
+    options: TtsSpeakOptions,
+    signal?: AbortSignal,
+  ): Promise<Blob> {
+    const cleanText = options.text.trim();
+    if (!cleanText) {
+      throw new Error('Cannot speak empty text.');
+    }
+
+    const chosenVoice =
+      options.voiceId && this.cachedVoices.some((v) => v.id === options.voiceId)
+        ? options.voiceId
+        : this.defaultVoice;
+
+    const resp = await fetch(`${API_BASE}/api/v1/voice/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        text: cleanText,
+        voice: chosenVoice,
+        speed: options.rate,
+        lang: 'en-us',
+      }),
+    });
+
+    if (!resp.ok) {
+      let detail = `Kokoro TTS failed (${resp.status})`;
+      try {
+        const errJson = (await resp.json()) as { detail?: string };
+        if (errJson.detail) detail = errJson.detail;
+      } catch {
+        // Ignore non-JSON error body
+      }
+      throw new Error(detail);
+    }
+
+    return resp.blob();
+  }
+
   async speak(options: TtsSpeakOptions, callbacks: TtsProviderCallbacks): Promise<void> {
     const cleanText = options.text.trim();
     if (!cleanText) {
@@ -86,37 +126,9 @@ export class BackendKokoroTtsAdapter implements TtsProviderAdapter {
     const controller = new AbortController();
     this.activeAbort = controller;
 
-    const chosenVoice =
-      options.voiceId && this.cachedVoices.some((v) => v.id === options.voiceId)
-        ? options.voiceId
-        : this.defaultVoice;
-
     let wavBlob: Blob;
     try {
-      const resp = await fetch(`${API_BASE}/api/v1/voice/tts`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          text: cleanText,
-          voice: chosenVoice,
-          speed: options.rate,
-          lang: 'en-us',
-        }),
-      });
-
-      if (!resp.ok) {
-        let detail = `Kokoro TTS failed (${resp.status})`;
-        try {
-          const errJson = (await resp.json()) as { detail?: string };
-          if (errJson.detail) detail = errJson.detail;
-        } catch {
-          // Ignore non-JSON error body
-        }
-        throw new Error(detail);
-      }
-
-      wavBlob = await resp.blob();
+      wavBlob = await this.synthesizeBlob(options, controller.signal);
     } catch (err) {
       if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
         callbacks.onEnd();

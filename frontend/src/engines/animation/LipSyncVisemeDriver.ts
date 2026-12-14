@@ -64,6 +64,7 @@ export class LipSyncVisemeDriver {
   private audioCtx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private freqData: Uint8Array<ArrayBuffer> | null = null;
+  private timeData: Uint8Array<ArrayBuffer> | null = null;
   private activeSource: AudioBufferSourceNode | null = null;
   private activeElementSource: MediaElementAudioSourceNode | null = null;
   private activeAudioElement: HTMLAudioElement | null = null;
@@ -71,6 +72,7 @@ export class LipSyncVisemeDriver {
 
   private readonly currentWeights: VisemeWeights = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
   private readonly targetWeights: VisemeWeights = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+  private readonly formantScores: VisemeWeights = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
 
   private pulseViseme: VrmVisemeName | null = null;
   private pulseRemaining = 0;
@@ -78,6 +80,8 @@ export class LipSyncVisemeDriver {
   private externalAnalyser: AnalyserNode | null = null;
   private externalSampleRate = 48000;
   private externalFreqData: Uint8Array<ArrayBuffer> | null = null;
+  private externalTimeData: Uint8Array<ArrayBuffer> | null = null;
+  private speechPeakRms = 0.08;
 
   private synthActive = false;
   private synthPaused = false;
@@ -102,9 +106,10 @@ export class LipSyncVisemeDriver {
       this.audioCtx = new AudioContext();
       this.analyser = this.audioCtx.createAnalyser();
       this.analyser.fftSize = 512;
-      this.analyser.smoothingTimeConstant = 0.65;
+      this.analyser.smoothingTimeConstant = 0.25;
       this.analyser.connect(this.audioCtx.destination);
       this.freqData = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
+      this.timeData = new Uint8Array(new ArrayBuffer(this.analyser.fftSize));
     }
     if (this.audioCtx.state === 'suspended') {
       void this.audioCtx.resume();
@@ -233,6 +238,12 @@ export class LipSyncVisemeDriver {
     this.externalFreqData = analyser
       ? new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount))
       : null;
+    this.externalTimeData = analyser
+      ? new Uint8Array(new ArrayBuffer(analyser.fftSize))
+      : null;
+    if (!analyser) {
+      this.speechPeakRms = 0.08;
+    }
   }
 
   /**
@@ -296,6 +307,7 @@ export class LipSyncVisemeDriver {
       this.audioCtx = null;
       this.analyser = null;
       this.freqData = null;
+      this.timeData = null;
     }
   }
 
@@ -329,57 +341,106 @@ export class LipSyncVisemeDriver {
           : this.isPlayingAudio
             ? this.freqData
             : null;
+      const activeTimeData =
+        this.externalAnalyser && this.externalTimeData
+          ? this.externalTimeData
+          : this.isPlayingAudio
+            ? this.timeData
+            : null;
       const sampleRate = this.externalAnalyser
         ? this.externalSampleRate
         : (this.audioCtx?.sampleRate ?? 48000);
 
-      if (activeAnalyser && activeFreqData) {
-        activeAnalyser.getByteFrequencyData(activeFreqData);
+      if (activeAnalyser && activeFreqData && activeTimeData) {
+        // 1. Instantaneous time-domain RMS for sharp syllable open/close transitions
+        activeAnalyser.getByteTimeDomainData(activeTimeData);
+        let sumSq = 0;
+        for (let i = 0; i < activeTimeData.length; i += 1) {
+          const sample = (activeTimeData[i] - 128) / 128;
+          sumSq += sample * sample;
+        }
+        const rms = Math.sqrt(sumSq / activeTimeData.length);
 
-        const nyquist = sampleRate / 2;
-        const binHz = nyquist / activeFreqData.length;
-
-        let lowEnergy = 0;
-        let lowCount = 0;
-        let midEnergy = 0;
-        let midCount = 0;
-        let highEnergy = 0;
-        let highCount = 0;
-
-        for (let i = 1; i < activeFreqData.length; i += 1) {
-          const hz = i * binHz;
-          const val = activeFreqData[i] / 255;
-          if (hz >= 180 && hz < 650) {
-            lowEnergy += val;
-            lowCount += 1;
-          } else if (hz >= 650 && hz < 1550) {
-            midEnergy += val;
-            midCount += 1;
-          } else if (hz >= 1550 && hz < 3400) {
-            highEnergy += val;
-            highCount += 1;
-          }
+        // Adaptive peak envelope tracks voice dynamics so syllables clearly open & close
+        if (rms > this.speechPeakRms) {
+          this.speechPeakRms = rms;
+        } else {
+          this.speechPeakRms = Math.max(
+            0.08,
+            this.speechPeakRms * Math.exp(-0.9 * delta),
+          );
         }
 
-        const lowAvg = lowCount > 0 ? lowEnergy / lowCount : 0;
-        const midAvg = midCount > 0 ? midEnergy / midCount : 0;
-        const highAvg = highCount > 0 ? highEnergy / highCount : 0;
-        const total = lowAvg * 0.35 + midAvg * 0.4 + highAvg * 0.25;
+        const noiseFloor = 0.018;
+        const normalizedRms =
+          rms > noiseFloor
+            ? Math.min(1, (rms - noiseFloor) / Math.max(0.06, this.speechPeakRms - noiseFloor))
+            : 0;
+        // Nonlinear curve keeps consonants/micro-pauses nearly closed while syllables pop cleanly
+        const jawOpen = Math.pow(normalizedRms, 1.25);
 
-        // Noise gate keeps mouth naturally closed during silence/pauses
-        if (total > 0.055) {
-          const gain = Math.min(1.0, (total - 0.055) * 3.1);
+        if (jawOpen > 0.04) {
+          activeAnalyser.getByteFrequencyData(activeFreqData);
+          const nyquist = sampleRate / 2;
+          const binHz = nyquist / activeFreqData.length;
+
+          let lowEnergy = 0;
+          let lowCount = 0;
+          let midEnergy = 0;
+          let midCount = 0;
+          let highEnergy = 0;
+          let highCount = 0;
+
+          for (let i = 1; i < activeFreqData.length; i += 1) {
+            const hz = i * binHz;
+            const val = activeFreqData[i] / 255;
+            if (hz >= 180 && hz < 650) {
+              lowEnergy += val;
+              lowCount += 1;
+            } else if (hz >= 650 && hz < 1650) {
+              midEnergy += val;
+              midCount += 1;
+            } else if (hz >= 1650 && hz < 3800) {
+              highEnergy += val;
+              highCount += 1;
+            }
+          }
+
+          const lowAvg = lowCount > 0 ? lowEnergy / lowCount : 0;
+          const midAvg = midCount > 0 ? midEnergy / midCount : 0;
+          const highAvg = highCount > 0 ? highEnergy / highCount : 0;
           const bandSum = lowAvg + midAvg + highAvg + 0.0001;
+
           const lowShare = lowAvg / bandSum;
           const midShare = midAvg / bandSum;
           const highShare = highAvg / bandSum;
 
-          // Map spectral formant balance across VRM 5-vowel visemes
-          this.targetWeights.aa = gain * (midShare * 1.15);
-          this.targetWeights.oh = gain * (lowShare * 0.72 + midShare * 0.35);
-          this.targetWeights.ou = gain * (lowShare * 0.78);
-          this.targetWeights.ee = gain * (highShare * 0.95);
-          this.targetWeights.ih = gain * (highShare * 0.65 + midShare * 0.25);
+          // Score all 5 vowels then keep only dominant + secondary shape for clear lip contrast
+          this.formantScores.aa = midShare * 1.2;
+          this.formantScores.oh = lowShare * 0.72 + midShare * 0.42;
+          this.formantScores.ou = lowShare * 1.05;
+          this.formantScores.ee = highShare * 1.15;
+          this.formantScores.ih = highShare * 0.62 + midShare * 0.45;
+
+          let topKey: VrmVisemeName = 'aa';
+          let topScore = -1;
+          let secondKey: VrmVisemeName = 'oh';
+          let secondScore = -1;
+          for (const key of VRM_VISEMES) {
+            const sc = this.formantScores[key];
+            if (sc > topScore) {
+              secondKey = topKey;
+              secondScore = topScore;
+              topKey = key;
+              topScore = sc;
+            } else if (sc > secondScore) {
+              secondKey = key;
+              secondScore = sc;
+            }
+          }
+
+          this.targetWeights[topKey] = jawOpen * 0.78;
+          this.targetWeights[secondKey] = jawOpen * 0.22;
         }
       } else if (this.synthActive && !this.synthPaused) {
         this.synthClock += delta * this.synthRate;
@@ -405,11 +466,11 @@ export class LipSyncVisemeDriver {
 
     normalizeVisemeWeights(this.targetWeights);
 
-    // Smooth attack (fast) and release (slightly softer) for organic speech cadence
+    // Snappy syllable attack/release so mouth closes crisply between spoken words
     for (const key of VRM_VISEMES) {
       const target = this.targetWeights[key] * mouthAttenuation;
       const current = this.currentWeights[key];
-      const speed = target > current ? 26 : 16;
+      const speed = target > current ? 34 : 24;
       const alpha = 1 - Math.exp(-speed * delta);
       const next = current + (target - current) * alpha;
       this.currentWeights[key] = next < 0.002 ? 0 : next;

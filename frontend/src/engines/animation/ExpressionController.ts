@@ -87,6 +87,11 @@ export class ExpressionController {
         if (matched) {
           this.resolvedKeys[expr] = matched;
           supported.push(expr);
+          const exprObj = expressionManager.getExpression(matched);
+          // Prevent VRM overrideMouth='block' on emotion presets from muting visemes during speech
+          if (exprObj && exprObj.overrideMouth === 'block') {
+            exprObj.overrideMouth = 'none';
+          }
           break;
         }
       }
@@ -171,8 +176,17 @@ export class ExpressionController {
     for (const expr of AVATAR_EXPRESSIONS) {
       let target = 0;
       if (expr === this.targetExpression && expr !== 'neutral') {
-        // Slightly soften strong mouth-shaping emotions while actively speaking
-        const speakingCap = isSpeaking ? 0.72 : 0.92;
+        // Keep mouth-shaping emotions subtle during speech so visemes drive lip sync cleanly
+        let speakingCap = 0.92;
+        if (isSpeaking) {
+          if (expr === 'surprised') {
+            speakingCap = 0.18;
+          } else if (expr === 'sad' || expr === 'angry') {
+            speakingCap = 0.35;
+          } else {
+            speakingCap = 0.48;
+          }
+        }
         target = Math.min(this.targetIntensity, speakingCap);
       }
 

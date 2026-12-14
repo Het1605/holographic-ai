@@ -22,6 +22,13 @@ export interface VoiceTelemetryFrame {
   vadStatus: VadStatus;
 }
 
+interface SpeechQueueItem {
+  text: string;
+  generation: number;
+  controller: AbortController;
+  preparedAudio?: Promise<AudioBuffer | null>;
+}
+
 export interface VoiceEngineCallbacks {
   onMicActiveChange?: (active: boolean) => void;
   onPermissionChange?: (perm: MicPermissionState) => void;
@@ -31,6 +38,7 @@ export interface VoiceEngineCallbacks {
   onVoicesChange?: (voices: VoiceOption[]) => void;
   onKokoroStatusChange?: (ready: boolean, activeProviderId: string) => void;
   onAvatarStateRequest?: (state: AvatarFsmState) => void;
+  onSpeechQueueDrained?: () => void;
   onError?: (message: string) => void;
   onInterrupted?: () => void;
 }
@@ -62,6 +70,12 @@ export class VoiceEngine {
   private readonly emptyBins = new Float32Array(24);
   private onTelemetryFrame?: (frame: VoiceTelemetryFrame) => void;
 
+  private speechQueue: SpeechQueueItem[] = [];
+  private activeQueueItem: SpeechQueueItem | null = null;
+  private drainingQueue = false;
+  private queueGeneration = 0;
+  private ttsEchoCooldownUntil = 0;
+
   constructor(initialSettings: VoiceSettings) {
     this.settings = initialSettings;
     this.audioInput = new AudioInputService(24);
@@ -87,10 +101,13 @@ export class VoiceEngine {
         this.callbacks.onTtsStatusChange?.('paused');
         animationBridge.setExternalAnalyser(null);
       } else {
-        this.currentTtsStatus = 'idle';
-        this.callbacks.onTtsStatusChange?.('idle');
         animationBridge.setExternalAnalyser(null);
-        this.callbacks.onAvatarStateRequest?.(this.micActive ? 'LISTENING' : 'IDLE');
+        if (!this.drainingQueue) {
+          this.ttsEchoCooldownUntil = performance.now() + 450;
+          this.currentTtsStatus = 'idle';
+          this.callbacks.onTtsStatusChange?.('idle');
+          this.callbacks.onAvatarStateRequest?.(this.micActive ? 'LISTENING' : 'IDLE');
+        }
       }
     });
 
@@ -185,7 +202,19 @@ export class VoiceEngine {
 
       if (this.micActive) {
         const micFrame = this.audioInput.sampleFrame();
-        const vadStatus = this.vad.processRms(micFrame.rms, deltaMs);
+        // Suppress speaker acoustic echo from triggering false self-barge-in on laptop mics
+        const speakingNow = this.isSpeakingOrQueued;
+        if (speakingNow) {
+          this.vad.setThreshold(Math.max(0.16, this.settings.vadThreshold * 3.0));
+          this.vad.setMinSpeechMs(220);
+        } else {
+          this.vad.setThreshold(this.settings.vadThreshold);
+          this.vad.setMinSpeechMs(90);
+        }
+        const vadStatus =
+          speakingNow && !this.settings.bargeInEnabled
+            ? 'silence'
+            : this.vad.processRms(micFrame.rms, deltaMs);
         this.onTelemetryFrame?.({
           micRms: micFrame.rms,
           bins: this.currentTtsStatus === 'speaking' && this.audioOutput.isPlaying
@@ -245,6 +274,10 @@ export class VoiceEngine {
       try {
         await this.stt.start(this.settings.lang, this.settings.continuousListening, {
           onTranscript: (res) => {
+            // Ignore speaker-leak transcripts while HOLO is speaking (or during brief post-speech echo decay)
+            if (this.isSpeakingOrQueued || performance.now() < this.ttsEchoCooldownUntil) {
+              return;
+            }
             if (res.isFinal) {
               this.callbacks.onTranscript?.('', res.text);
             } else {
@@ -279,11 +312,164 @@ export class VoiceEngine {
     }
   }
 
+  get isSpeakingOrQueued(): boolean {
+    return this.currentTtsStatus !== 'idle' || this.drainingQueue || this.speechQueue.length > 0;
+  }
+
+  enqueueSpeechChunk(text: string): void {
+    const clean = text.trim();
+    if (!clean) return;
+
+    const generation = this.queueGeneration;
+    const controller = new AbortController();
+    const useKokoro =
+      this.settings.ttsProvider === 'kokoro' && this.kokoroAdapter.isBackendReady;
+
+    const item: SpeechQueueItem = {
+      text: clean,
+      generation,
+      controller,
+    };
+
+    if (useKokoro) {
+      item.preparedAudio = this.kokoroAdapter
+        .synthesizeBlob(
+          {
+            text: clean,
+            voiceId: this.settings.selectedVoiceId || undefined,
+            rate: this.settings.rate,
+            pitch: this.settings.pitch,
+            volume: this.settings.volume,
+            lang: this.settings.lang,
+          },
+          controller.signal,
+        )
+        .then((blob) => {
+          if (generation !== this.queueGeneration || controller.signal.aborted) {
+            return null;
+          }
+          return this.audioOutput.decodeBlob(blob);
+        })
+        .catch((err: unknown) => {
+          if (controller.signal.aborted || generation !== this.queueGeneration) {
+            return null;
+          }
+          this.callbacks.onError?.(
+            err instanceof Error ? err.message : 'Kokoro synthesis chunk failed.',
+          );
+          return null;
+        });
+    }
+
+    this.speechQueue.push(item);
+    void this.drainSpeechQueue();
+  }
+
+  private async drainSpeechQueue(): Promise<void> {
+    if (this.drainingQueue) return;
+    this.drainingQueue = true;
+    const activeGen = this.queueGeneration;
+
+    this.currentTtsStatus = 'speaking';
+    this.callbacks.onTtsStatusChange?.('speaking');
+    this.callbacks.onAvatarStateRequest?.('SPEAKING');
+    this.startMonitorLoop();
+
+    try {
+      while (this.speechQueue.length > 0 && activeGen === this.queueGeneration) {
+        const item = this.speechQueue.shift()!;
+        this.activeQueueItem = item;
+        if (item.generation !== this.queueGeneration || item.controller.signal.aborted) {
+          continue;
+        }
+
+        if (item.preparedAudio) {
+          const decoded = await item.preparedAudio;
+          if (!decoded || item.generation !== this.queueGeneration || item.controller.signal.aborted) {
+            continue;
+          }
+          await this.audioOutput.playBuffer(decoded);
+        } else {
+          await new Promise<void>((resolve) => {
+            void this.browserTtsAdapter
+              .speak(
+                {
+                  text: item.text,
+                  voiceId: this.settings.selectedVoiceId || undefined,
+                  rate: this.settings.rate,
+                  pitch: this.settings.pitch,
+                  volume: this.settings.volume,
+                  lang: this.settings.lang,
+                },
+                {
+                  onStart: () => {
+                    animationBridge.setSpeechSynthesisState(true, false, this.settings.rate);
+                  },
+                  onPause: () => {
+                    this.currentTtsStatus = 'paused';
+                    this.callbacks.onTtsStatusChange?.('paused');
+                    animationBridge.setSpeechSynthesisState(true, true, this.settings.rate);
+                  },
+                  onResume: () => {
+                    this.currentTtsStatus = 'speaking';
+                    this.callbacks.onTtsStatusChange?.('speaking');
+                    animationBridge.setSpeechSynthesisState(true, false, this.settings.rate);
+                  },
+                  onWordBoundary: (word) => {
+                    animationBridge.triggerWordBoundaryViseme(word, this.settings.rate);
+                  },
+                  onEnd: () => {
+                    animationBridge.setSpeechSynthesisState(false);
+                    resolve();
+                  },
+                  onError: (msg) => {
+                    animationBridge.setSpeechSynthesisState(false);
+                    this.callbacks.onError?.(msg);
+                    resolve();
+                  },
+                },
+              )
+              .catch(() => resolve());
+          });
+        }
+      }
+    } finally {
+      this.activeQueueItem = null;
+      this.drainingQueue = false;
+      if (activeGen === this.queueGeneration) {
+        this.ttsEchoCooldownUntil = performance.now() + 450;
+        this.currentTtsStatus = 'idle';
+        animationBridge.setExternalAnalyser(null);
+        animationBridge.setSpeechSynthesisState(false);
+        this.callbacks.onTtsStatusChange?.('idle');
+        this.callbacks.onAvatarStateRequest?.(this.micActive ? 'LISTENING' : 'IDLE');
+        this.callbacks.onSpeechQueueDrained?.();
+        if (!this.micActive) {
+          this.stopMonitorLoop();
+        }
+      }
+    }
+  }
+
+  clearSpeechQueue(): void {
+    this.queueGeneration += 1;
+    if (this.activeQueueItem) {
+      this.activeQueueItem.controller.abort();
+      this.activeQueueItem = null;
+    }
+    for (const item of this.speechQueue) {
+      item.controller.abort();
+    }
+    this.speechQueue = [];
+    this.drainingQueue = false;
+    this.stopSpeaking();
+  }
+
   async speakText(text: string): Promise<void> {
     const clean = text.trim();
     if (!clean) return;
 
-    this.stopSpeaking();
+    this.clearSpeechQueue();
 
     if (this.settings.ttsProvider === 'kokoro' && !this.kokoroAdapter.isBackendReady) {
       await this.refreshKokoroVoices();
@@ -391,14 +577,14 @@ export class VoiceEngine {
   }
 
   interruptSpeaking(): void {
-    if (this.currentTtsStatus === 'idle') return;
-    this.stopSpeaking();
+    if (!this.isSpeakingOrQueued) return;
+    this.clearSpeechQueue();
     this.callbacks.onInterrupted?.();
   }
 
   dispose(): void {
     this.stopMicrophone();
-    this.stopSpeaking();
+    this.clearSpeechQueue();
     this.stopMonitorLoop();
     this.unsubscribeVoices?.();
     this.unsubscribeVoices = null;

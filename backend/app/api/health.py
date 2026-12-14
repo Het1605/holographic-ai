@@ -1,7 +1,7 @@
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from app.core.config import settings
+from app.ai.registry import provider_registry
 
 router = APIRouter(prefix="/api/v1", tags=["system"])
 
@@ -19,6 +19,6 @@ async def get_health() -> HealthResponse:
     return HealthResponse(
         status="ok",
         service="holo-ai-backend",
-        ai_provider=settings.ai_provider,
+        ai_provider=provider_registry.active_provider_name,
         milestone="M1",
     )
