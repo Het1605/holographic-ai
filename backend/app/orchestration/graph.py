@@ -3,6 +3,7 @@ import json
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -26,10 +27,13 @@ from app.orchestration.tools import (
     HoloToolRegistry,
     ToolExecutionContext,
     compute_approval_request_hash,
+    compute_call_signature,
     create_default_tool_registry,
 )
 
 MAX_TOOL_ITERATIONS = 3
+MAX_TOOL_FAILURES_PER_TURN = 2
+MAX_READ_ONLY_CONCURRENCY = 4
 DEFAULT_APPROVAL_TTL_SECONDS = 120
 
 
@@ -40,6 +44,7 @@ class TurnEvent:
     kind: Literal[
         "emotion",
         "token",
+        "progress",
         "approval_request",
         "awaiting_approval",
         "completed",
@@ -51,6 +56,48 @@ class TurnEvent:
     delta: str = ""
     used_fallback: bool = False
     approval_payload: dict[str, object] | None = None
+    progress_payload: dict[str, object] | None = None
+
+
+def _build_task_progress(
+    existing: object,
+    *,
+    hop: int,
+    status: str,
+    stop_reason: str | None = None,
+    append_steps: list[dict[str, object]] | None = None,
+    step_status_updates: dict[str, str] | None = None,
+) -> dict[str, object]:
+    """Maintain JSON-primitive task progress and step state across tool hops."""
+    prev_steps = (
+        existing.get("steps", []) if isinstance(existing, dict) else []
+    )
+    steps: list[dict[str, object]] = [
+        dict(s) for s in prev_steps if isinstance(s, dict)
+    ]
+    if step_status_updates:
+        for step in steps:
+            exec_id = str(step.get("execution_id", ""))
+            if exec_id in step_status_updates:
+                step["status"] = step_status_updates[exec_id]
+    if append_steps:
+        existing_ids = {str(s.get("execution_id", "")) for s in steps}
+        for s in append_steps:
+            eid = str(s.get("execution_id", ""))
+            if eid and eid in existing_ids:
+                for cur in steps:
+                    if str(cur.get("execution_id", "")) == eid:
+                        cur["status"] = s.get("status", cur.get("status"))
+            else:
+                steps.append(dict(s))
+
+    return {
+        "hop": hop,
+        "max_hops": MAX_TOOL_ITERATIONS,
+        "status": status,
+        "stop_reason": stop_reason,
+        "steps": steps,
+    }
 
 
 @dataclass(slots=True)
@@ -61,6 +108,27 @@ class GraphRuntime:
     registry: ProviderRegistry
     tools: HoloToolRegistry
     cancel_event: asyncio.Event
+    emit_progress: bool = False
+
+
+def _maybe_emit_progress(
+    runtime: GraphRuntime,
+    *,
+    provider: str,
+    emotion: str,
+    intensity: float,
+    payload: dict[str, object],
+) -> None:
+    if runtime.emit_progress:
+        get_stream_writer()(
+            TurnEvent(
+                kind="progress",
+                provider=provider,
+                emotion=emotion,
+                intensity=intensity,
+                progress_payload=payload,
+            )
+        )
 
 
 def _get_runtime(config: RunnableConfig) -> GraphRuntime:
@@ -113,6 +181,11 @@ async def context_load_node(
     if runtime.cancel_event.is_set():
         return {"was_interrupted": True}
 
+    prior_clarification = state.get("pending_clarification")
+    promoted_clarification = (
+        dict(prior_clarification) if isinstance(prior_clarification, dict) else None
+    )
+
     return {
         "session_id": session.id,
         "persona_id": persona.id,
@@ -130,6 +203,20 @@ async def context_load_node(
         "tool_results": [],
         "approval_decision": None,
         "tool_iteration": 0,
+        "selected_tools": [],
+        "force_final_response": False,
+        "call_history_signatures": [],
+        "failed_signatures": [],
+        "failure_count": 0,
+        "pending_clarification": None,
+        "clarification_context": promoted_clarification,
+        "final_response_reason": None,
+        "task_progress": _build_task_progress(
+            None,
+            hop=0,
+            status="idle",
+            stop_reason=None,
+        ),
     }
 
 
@@ -139,13 +226,31 @@ def _route_after_context(state: HoloGraphState) -> Literal["companion_node", "__
     return "companion_node"
 
 
+def compact_tool_output(output_payload: object, max_chars: int = 800) -> str:
+    """Serialize tool output cleanly, wrapping oversized payloads into compact valid JSON."""
+    serialized = json.dumps(output_payload, ensure_ascii=False, separators=(",", ":"))
+    if len(serialized) <= max_chars:
+        return serialized
+    preview_cap = max(80, max_chars - 56)
+    return json.dumps(
+        {
+            "compacted": True,
+            "summary": serialized[:preview_cap] + "...",
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
 def _build_turn_messages(state: HoloGraphState) -> list[ChatMessage]:
+    max_prior = max(0, state.get("max_history_messages", 12) - 1)
+    prior_history = state["history"][-max_prior:] if max_prior > 0 else []
     chat_history = [
         ChatMessage(
             role="assistant" if m["role"] == "assistant" else "user",
             content=m["content"],
         )
-        for m in state["history"]
+        for m in prior_history
     ]
     chat_history.append(ChatMessage(role="user", content=state["user_text"]))
 
@@ -179,7 +284,7 @@ def _build_turn_messages(state: HoloGraphState) -> list[ChatMessage]:
             chat_history.append(
                 ChatMessage(
                     role="tool",
-                    content=json.dumps(output_payload, ensure_ascii=False),
+                    content=compact_tool_output(output_payload),
                     tool_name=str(item.get("name", "")),
                 )
             )
@@ -191,8 +296,8 @@ async def companion_node(
     config: RunnableConfig,
 ) -> dict[str, object]:
     """
-    Stream AI response via AIProviderPort, or capture tool calls and prepare HITL approval
-    ONCE before entering tool_approval_node (never emitting approval_request pre-checkpoint).
+    Stream AI response via AIProviderPort or emit raw tool call proposals
+    to deterministic `tool_dispatch_node` (keeping streaming separate from routing/guards).
     """
     runtime = _get_runtime(config)
     writer = get_stream_writer()
@@ -205,18 +310,77 @@ async def companion_node(
     active_provider_id = provider.provider_id
     model_arg = runtime.registry.active_model if active_provider_id == "ollama" else None
 
+    effective_prompt = state["system_prompt"]
+    clar_ctx = state.get("clarification_context")
+    force_final = bool(state.get("force_final_response", False))
+    final_reason = state.get("final_response_reason")
+    current_iter = state.get("tool_iteration", 0)
+    if isinstance(clar_ctx, dict):
+        intended = str(clar_ctx.get("intended_tool", "")).strip()
+        missing = clar_ctx.get("missing_fields")
+        missing_str = (
+            ", ".join(str(m) for m in missing)
+            if isinstance(missing, list) and missing
+            else "required details"
+        )
+        if force_final:
+            effective_prompt += (
+                f"\n[Clarification Needed: Required details for '{intended}' are missing "
+                f"({missing_str}). Ask the user one short polite question instead of guessing.]"
+            )
+        else:
+            orig = str(clar_ctx.get("original_user_text", "")).strip()
+            effective_prompt += (
+                f"\n[Clarification Follow-Up: The user is replying to clarify '{intended}' "
+                f"(original ask: '{orig}', missing: {missing_str}). Use their reply directly.]"
+            )
+    elif force_final and final_reason:
+        effective_prompt += (
+            f"\n[Orchestration Note: Tools are disabled for this reply ({final_reason}). "
+            "Respond concisely to the user with what you already know.]"
+        )
+    elif current_iter > 0:
+        prior_names = [
+            str(r.get("name", ""))
+            for r in state.get("tool_results", [])
+            if isinstance(r, dict) and r.get("name")
+        ]
+        remaining_hops = max(0, MAX_TOOL_ITERATIONS - current_iter)
+        tools_summary = ", ".join(prior_names) if prior_names else "none"
+        effective_prompt += (
+            f"\n[Task Budget: Tool hop {current_iter}/{MAX_TOOL_ITERATIONS} completed "
+            f"(ran: {tools_summary}; remaining hops: {remaining_hops}). "
+            "If you have enough facts to answer the user cleanly, answer directly now.]"
+        )
+
     persona = PersonaConfig(
         id=state["persona_id"],
-        system_prompt=state["system_prompt"],
+        system_prompt=effective_prompt,
         default_emotion=state["default_emotion"],
         temperature=state["temperature"],
         max_history_messages=state["max_history_messages"],
     )
     chat_history = _build_turn_messages(state)
-    current_iter = state.get("tool_iteration", 0)
+    tools_allowed = (not force_final) and (current_iter < MAX_TOOL_ITERATIONS)
+    selector_query = state["user_text"]
+    if isinstance(clar_ctx, dict) and not force_final:
+        orig_text = str(clar_ctx.get("original_user_text", "")).strip()
+        intended_tool = str(clar_ctx.get("intended_tool", "")).strip()
+        selector_query = f"{selector_query} {orig_text} {intended_tool}".strip()
+
     active_tools = (
-        runtime.tools.list_schemas() if current_iter < MAX_TOOL_ITERATIONS else None
+        runtime.tools.select_schemas(
+            user_text=selector_query,
+            prior_tool_results=state.get("tool_results", []),
+            history=state.get("history", []),
+            tool_iteration=current_iter,
+            include_core_on_greetings=True,
+            preserve_prefix_order=True,
+        )
+        if tools_allowed
+        else None
     )
+    selected_names = [tool.name for tool in (active_tools or [])]
 
     accumulated: list[str] = []
     last_emotion = persona.default_emotion
@@ -235,14 +399,15 @@ async def companion_node(
         async for chunk in stream:
             if runtime.cancel_event.is_set():
                 break
+            emotion_changed = (chunk.emotion, chunk.intensity) != (last_emotion, last_intensity)
             last_emotion = chunk.emotion
             last_intensity = chunk.intensity
 
-            if chunk.tool_calls:
+            if chunk.tool_calls and tools_allowed:
                 captured_tool_calls = chunk.tool_calls
                 continue
 
-            if not emitted_emotion:
+            if not emitted_emotion or (emotion_changed and chunk.delta == ""):
                 emitted_emotion = True
                 writer(
                     TurnEvent(
@@ -291,77 +456,51 @@ async def companion_node(
             "was_interrupted": True,
         }
 
-    # Tool-call path (no spoken text leaked)
-    if captured_tool_calls and current_iter < MAX_TOOL_ITERATIONS:
-        normalized_calls: list[dict[str, object]] = []
-        for idx, tc in enumerate(captured_tool_calls):
-            registered = runtime.tools.get(tc.name)
-            tier = registered.schema.permission_tier if registered else "SIDE_EFFECT"
-            _, clean_args, validation_err = runtime.tools.validate_arguments(tc.name, tc.arguments)
-            exec_id = f"{state['turn_id']}:iter{current_iter}:{idx}:{tc.call_id or 'call'}"
-            normalized_calls.append(
-                {
-                    "execution_id": exec_id,
-                    "call_id": tc.call_id or f"call_{idx}",
-                    "name": tc.name,
-                    "permission_tier": tier,
-                    "arguments": clean_args if clean_args is not None else tc.arguments,
-                    "validation_error": validation_err,
-                    "iteration": current_iter,
-                }
-            )
-
-        pending_approval: dict[str, object] | None = None
-        if runtime.tools.requires_approval(normalized_calls):
-            approval_id = f"appr_{uuid.uuid4().hex[:12]}"
-            expires_at = (
-                datetime.now(UTC) + timedelta(seconds=DEFAULT_APPROVAL_TTL_SECONDS)
-            ).isoformat()
-            request_hash = compute_approval_request_hash(
-                session_id=state["session_id"],
-                thread_id=state["session_id"],
-                turn_id=state["turn_id"],
-                calls=normalized_calls,
-            )
-            primary = normalized_calls[0]
-            pending_approval = {
-                "approval_id": approval_id,
-                "session_id": state["session_id"],
-                "thread_id": state["session_id"],
-                "turn_id": state["turn_id"],
-                "execution_id": str(primary["execution_id"]),
-                "call_id": str(primary["call_id"]),
-                "request_hash": request_hash,
-                "expires_at": expires_at,
-                "used": False,
-                "calls": normalized_calls,
+    # Tool-call path -> delegate validation, loop guard, and approval prep to tool_dispatch_node
+    if captured_tool_calls and tools_allowed:
+        raw_calls: list[dict[str, object]] = [
+            {
+                "execution_id": (
+                    f"{state['turn_id']}:iter{current_iter}:{idx}:{tc.call_id or 'call'}"
+                ),
+                "call_id": tc.call_id or f"call_{idx}",
+                "name": tc.name,
+                "arguments": tc.arguments if isinstance(tc.arguments, dict) else {},
+                "iteration": current_iter,
             }
-            # Persist 'approval_requested' audit ONCE before entering tool_approval_node
-            await runtime.store.append_tool_audit(
-                session_id=state["session_id"],
-                turn_id=state["turn_id"],
-                approval_id=approval_id,
-                execution_id=str(primary["execution_id"]),
-                call_id=str(primary["call_id"]),
-                idempotency_key=f"{state['session_id']}:{primary['execution_id']}",
-                tool_name=",".join(str(c["name"]) for c in normalized_calls),
-                permission_tier=str(primary["permission_tier"]),
-                event_type="approval_requested",
-                request_hash=request_hash,
-                arguments={"calls": normalized_calls},
-                approval_status="pending",
-                execution_status="not_started",
-                result_summary=f"Awaiting human approval ({expires_at})",
-            )
-
+            for idx, tc in enumerate(captured_tool_calls)
+        ]
         return {
             "active_provider": active_provider_id,
             "active_model": model_arg or "mock-holo-v1",
-            "pending_tool_calls": normalized_calls,
-            "pending_approval": pending_approval,
+            "pending_tool_calls": raw_calls,
+            "pending_approval": None,
             "approval_decision": None,
             "was_interrupted": False,
+            "selected_tools": selected_names,
         }
+
+    terminal_status = "completed"
+    terminal_reason = final_reason or "completed"
+    if state.get("pending_clarification") is not None:
+        terminal_status = "clarification_needed"
+    elif current_iter >= MAX_TOOL_ITERATIONS and not final_reason:
+        terminal_reason = "max_iterations_reached"
+
+    done_progress = _build_task_progress(
+        state.get("task_progress"),
+        hop=current_iter,
+        status=terminal_status,
+        stop_reason=terminal_reason,
+    )
+    if done_progress.get("steps"):
+        _maybe_emit_progress(
+            runtime,
+            provider=active_provider_id,
+            emotion=last_emotion,
+            intensity=last_intensity,
+            payload=done_progress,
+        )
 
     return {
         "active_provider": active_provider_id,
@@ -372,17 +511,306 @@ async def companion_node(
         "pending_tool_calls": [],
         "pending_approval": None,
         "was_interrupted": False,
+        "selected_tools": selected_names,
+        "task_progress": done_progress,
     }
 
 
 def _route_after_companion(
     state: HoloGraphState,
-) -> Literal["tool_approval_node", "tool_execute_node", "__end__"]:
+) -> Literal["tool_dispatch_node", "__end__"]:
     if state.get("was_interrupted"):
         return "__end__"
-    calls = state.get("pending_tool_calls", [])
-    if not calls:
-        return "__end__"
+    if state.get("pending_tool_calls"):
+        return "tool_dispatch_node"
+    return "__end__"
+
+
+async def tool_dispatch_node(
+    state: HoloGraphState,
+    config: RunnableConfig,
+) -> dict[str, object]:
+    """
+    Deterministic zero-LLM control gate:
+    - Prevent duplicate/looped or repeatedly failed tool calls
+    - Validate allowlist + Pydantic arguments and flag incomplete/ambiguous requests
+    - Persist 'approval_requested' ONCE before entering replay-safe `tool_approval_node`
+    """
+    runtime = _get_runtime(config)
+    raw_calls = state.get("pending_tool_calls", [])
+    current_iter = state.get("tool_iteration", 0)
+    seen_sigs = list(state.get("call_history_signatures", []))
+    failed_sigs = list(state.get("failed_signatures", []))
+    failure_count = int(state.get("failure_count", 0))
+    results = list(state.get("tool_results", []))
+
+    valid_calls: list[dict[str, object]] = []
+    blocked_or_invalid: list[dict[str, object]] = []
+    clarification_payload: dict[str, object] | None = None
+    loop_blocked = False
+
+    for item in raw_calls:
+        exec_id = str(item.get("execution_id", ""))
+        call_id = str(item.get("call_id", "call_0"))
+        tool_name = str(item.get("name", "")).strip()
+        raw_args = item.get("arguments")
+        args_dict = raw_args if isinstance(raw_args, dict) else {}
+        sig = compute_call_signature(tool_name, args_dict)
+
+        registered = runtime.tools.get(tool_name)
+        tier = registered.schema.permission_tier if registered else "SIDE_EFFECT"
+
+        if sig in failed_sigs:
+            loop_blocked = True
+            blocked_or_invalid.append(
+                {
+                    "execution_id": exec_id,
+                    "call_id": call_id,
+                    "name": tool_name,
+                    "arguments": args_dict,
+                    "iteration": current_iter,
+                    "ok": False,
+                    "output": {
+                        "loop_prevented": True,
+                        "error": (
+                            f"Blocked repeated failed/denied call '{tool_name}' "
+                            "with identical arguments."
+                        ),
+                    },
+                }
+            )
+            continue
+
+        if sig in seen_sigs:
+            loop_blocked = True
+            blocked_or_invalid.append(
+                {
+                    "execution_id": exec_id,
+                    "call_id": call_id,
+                    "name": tool_name,
+                    "arguments": args_dict,
+                    "iteration": current_iter,
+                    "ok": False,
+                    "output": {
+                        "loop_prevented": True,
+                        "error": (
+                            f"Blocked duplicate '{tool_name}' call with identical arguments "
+                            "in the same turn."
+                        ),
+                    },
+                }
+            )
+            continue
+
+        _, clean_args, validation_err = runtime.tools.validate_arguments(tool_name, args_dict)
+        if validation_err or clean_args is None:
+            failed_sigs.append(sig)
+            failure_count += 1
+            missing_fields = (
+                runtime.tools.inspect_missing_fields(tool_name, args_dict)
+                if registered is not None
+                else []
+            )
+            if missing_fields and clarification_payload is None:
+                clarification_payload = {
+                    "intended_tool": tool_name,
+                    "missing_fields": missing_fields,
+                    "original_user_text": state["user_text"],
+                }
+            blocked_or_invalid.append(
+                {
+                    "execution_id": exec_id,
+                    "call_id": call_id,
+                    "name": tool_name,
+                    "arguments": args_dict,
+                    "iteration": current_iter,
+                    "ok": False,
+                    "output": {
+                        "error": validation_err or "Invalid tool arguments.",
+                        "clarification_needed": bool(missing_fields),
+                        "missing_fields": missing_fields,
+                        "intended_tool": tool_name,
+                    },
+                }
+            )
+            continue
+
+        valid_calls.append(
+            {
+                "execution_id": exec_id,
+                "call_id": call_id,
+                "name": tool_name,
+                "permission_tier": tier,
+                "arguments": clean_args,
+                "call_signature": sig,
+                "iteration": current_iter,
+            }
+        )
+
+    if blocked_or_invalid or not valid_calls:
+        results.extend(blocked_or_invalid)
+        reason = None
+        prog_status = "loop_prevented"
+        if clarification_payload is not None:
+            reason = "Required tool arguments are missing; ask user to clarify."
+            prog_status = "clarification_needed"
+        elif loop_blocked:
+            reason = "Duplicate or repeated failing tool call prevented."
+        elif failure_count >= MAX_TOOL_FAILURES_PER_TURN:
+            reason = "Tool failure limit reached for this turn."
+        elif not valid_calls:
+            reason = "No valid executable tool calls in batch."
+
+        blocked_steps = [
+            {
+                "execution_id": str(b.get("execution_id", "")),
+                "call_id": str(b.get("call_id", "")),
+                "name": str(b.get("name", "")),
+                "tier": "UNKNOWN",
+                "status": (
+                    "clarification_needed"
+                    if isinstance(b.get("output"), dict)
+                    and b["output"].get("clarification_needed")
+                    else "blocked_loop"
+                ),
+                "hop": current_iter,
+            }
+            for b in blocked_or_invalid
+        ]
+        next_progress = _build_task_progress(
+            state.get("task_progress"),
+            hop=current_iter + 1,
+            status=prog_status,
+            stop_reason=reason,
+            append_steps=blocked_steps,
+        )
+        _maybe_emit_progress(
+            runtime,
+            provider=state.get("active_provider", "mock"),
+            emotion=state.get("emotion", "neutral"),
+            intensity=state.get("intensity", 0.75),
+            payload=next_progress,
+        )
+
+        return {
+            "pending_tool_calls": [],
+            "pending_approval": None,
+            "tool_results": results,
+            "approval_decision": None,
+            "tool_iteration": current_iter + 1,
+            "call_history_signatures": seen_sigs,
+            "failed_signatures": failed_sigs,
+            "failure_count": failure_count,
+            "force_final_response": True,
+            "pending_clarification": clarification_payload,
+            "clarification_context": clarification_payload,
+            "final_response_reason": reason,
+            "task_progress": next_progress,
+        }
+
+    # Tier-partitioned execution: run safe READ_ONLY calls before any SIDE_EFFECT proposal
+    # so read-only lookups never wait behind HITL approval and side-effect args stay fresh.
+    read_only_calls = [
+        c for c in valid_calls if str(c.get("permission_tier", "")) == "READ_ONLY"
+    ]
+    sensitive_calls = [
+        c for c in valid_calls if str(c.get("permission_tier", "")) != "READ_ONLY"
+    ]
+    if read_only_calls and sensitive_calls:
+        valid_calls = read_only_calls
+
+    for c in valid_calls:
+        sig_str = str(c.get("call_signature", ""))
+        if sig_str and sig_str not in seen_sigs:
+            seen_sigs.append(sig_str)
+
+    pending_approval: dict[str, object] | None = None
+    if runtime.tools.requires_approval(valid_calls):
+        approval_id = f"appr_{uuid.uuid4().hex[:12]}"
+        expires_at = (
+            datetime.now(UTC) + timedelta(seconds=DEFAULT_APPROVAL_TTL_SECONDS)
+        ).isoformat()
+        request_hash = compute_approval_request_hash(
+            session_id=state["session_id"],
+            thread_id=state["session_id"],
+            turn_id=state["turn_id"],
+            calls=valid_calls,
+        )
+        primary = valid_calls[0]
+        pending_approval = {
+            "approval_id": approval_id,
+            "session_id": state["session_id"],
+            "thread_id": state["session_id"],
+            "turn_id": state["turn_id"],
+            "execution_id": str(primary["execution_id"]),
+            "call_id": str(primary["call_id"]),
+            "request_hash": request_hash,
+            "expires_at": expires_at,
+            "used": False,
+            "calls": valid_calls,
+        }
+        await runtime.store.append_tool_audit(
+            session_id=state["session_id"],
+            turn_id=state["turn_id"],
+            approval_id=approval_id,
+            execution_id=str(primary["execution_id"]),
+            call_id=str(primary["call_id"]),
+            idempotency_key=f"{state['session_id']}:{primary['execution_id']}",
+            tool_name=",".join(str(c["name"]) for c in valid_calls),
+            permission_tier=str(primary["permission_tier"]),
+            event_type="approval_requested",
+            request_hash=request_hash,
+            arguments={"calls": valid_calls},
+            approval_status="pending",
+            execution_status="not_started",
+            result_summary=f"Awaiting human approval ({expires_at})",
+        )
+
+    step_status = "awaiting_approval" if pending_approval is not None else "running"
+    dispatch_steps = [
+        {
+            "execution_id": str(c.get("execution_id", "")),
+            "call_id": str(c.get("call_id", "")),
+            "name": str(c.get("name", "")),
+            "tier": str(c.get("permission_tier", "")),
+            "status": step_status,
+            "hop": current_iter,
+        }
+        for c in valid_calls
+    ]
+    next_progress = _build_task_progress(
+        state.get("task_progress"),
+        hop=current_iter,
+        status="awaiting_approval" if pending_approval is not None else "running_tools",
+        stop_reason=None,
+        append_steps=dispatch_steps,
+    )
+    _maybe_emit_progress(
+        runtime,
+        provider=state.get("active_provider", "mock"),
+        emotion=state.get("emotion", "neutral"),
+        intensity=state.get("intensity", 0.75),
+        payload=next_progress,
+    )
+
+    return {
+        "pending_tool_calls": valid_calls,
+        "pending_approval": pending_approval,
+        "approval_decision": None,
+        "call_history_signatures": seen_sigs,
+        "failed_signatures": failed_sigs,
+        "failure_count": failure_count,
+        "force_final_response": False,
+        "final_response_reason": None,
+        "task_progress": next_progress,
+    }
+
+
+def _route_after_dispatch(
+    state: HoloGraphState,
+) -> Literal["tool_approval_node", "tool_execute_node", "companion_node"]:
+    if not state.get("pending_tool_calls"):
+        return "companion_node"
     if state.get("pending_approval") is not None:
         return "tool_approval_node"
     return "tool_execute_node"
@@ -459,9 +887,15 @@ async def tool_approval_node(
     }
     if decision == "denied":
         existing_results = list(state.get("tool_results", []))
+        failed_sigs = list(state.get("failed_signatures", []))
+        failure_count = int(state.get("failure_count", 0))
         for c in calls:
             if not isinstance(c, dict):
                 continue
+            call_sig = compute_call_signature(c.get("name", ""), c.get("arguments", {}))
+            if call_sig not in failed_sigs:
+                failed_sigs.append(call_sig)
+            failure_count += 1
             existing_results.append(
                 {
                     "execution_id": c.get("execution_id", ""),
@@ -476,9 +910,49 @@ async def tool_approval_node(
         updates["pending_tool_calls"] = []
         updates["tool_results"] = existing_results
         updates["tool_iteration"] = state.get("tool_iteration", 0) + 1
+        updates["failed_signatures"] = failed_sigs
+        updates["failure_count"] = failure_count
+        updates["pending_clarification"] = None
+        denied_updates = {
+            str(c.get("execution_id", "")): "denied"
+            for c in calls
+            if isinstance(c, dict) and c.get("execution_id")
+        }
+        updates["task_progress"] = _build_task_progress(
+            state.get("task_progress"),
+            hop=state.get("tool_iteration", 0) + 1,
+            status="running_tools",
+            stop_reason="approval_denied",
+            step_status_updates=denied_updates,
+        )
     elif decision in {"superseded", "cancelled", "expired"}:
         updates["pending_tool_calls"] = []
         updates["was_interrupted"] = True
+        closed_updates = {
+            str(c.get("execution_id", "")): decision
+            for c in calls
+            if isinstance(c, dict) and c.get("execution_id")
+        }
+        updates["task_progress"] = _build_task_progress(
+            state.get("task_progress"),
+            hop=state.get("tool_iteration", 0),
+            status="interrupted",
+            stop_reason=decision,
+            step_status_updates=closed_updates,
+        )
+    elif decision == "approved":
+        approved_updates = {
+            str(c.get("execution_id", "")): "running"
+            for c in calls
+            if isinstance(c, dict) and c.get("execution_id")
+        }
+        updates["task_progress"] = _build_task_progress(
+            state.get("task_progress"),
+            hop=state.get("tool_iteration", 0),
+            status="running_tools",
+            stop_reason=None,
+            step_status_updates=approved_updates,
+        )
 
     return updates
 
@@ -494,208 +968,508 @@ def _route_after_approval(
     return "__end__"
 
 
+class _ToolCancelledError(Exception):
+    """Internal signal raised when cancel_event interrupts an active tool call."""
+
+
+class _ToolTimeoutError(Exception):
+    """Internal signal raised when a tool exceeds its configured execution timeout."""
+
+
+async def _run_handler_with_cancel_and_timeout(
+    handler,
+    model_obj,
+    exec_ctx: ToolExecutionContext,
+    cancel_event: asyncio.Event,
+    timeout_s: float,
+) -> dict[str, object]:
+    if cancel_event.is_set():
+        raise _ToolCancelledError("Turn interrupted before tool handler execution.")
+
+    handler_task = asyncio.create_task(handler(model_obj, exec_ctx))
+    cancel_task = asyncio.create_task(cancel_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {handler_task, cancel_task},
+            timeout=max(0.05, timeout_s),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if cancel_task in done or cancel_event.is_set():
+            handler_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await handler_task
+            raise _ToolCancelledError("Tool execution cancelled by user interrupt.")
+
+        if handler_task not in done:
+            handler_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await handler_task
+            raise _ToolTimeoutError(f"Tool execution timed out after {timeout_s:.1f}s.")
+
+        return await handler_task
+    finally:
+        if not cancel_task.done():
+            cancel_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cancel_task
+
+
+async def _prepare_tool_execution(
+    call: dict[str, object],
+    *,
+    state: HoloGraphState,
+    runtime: GraphRuntime,
+    current_iter: int,
+    failed_sigs: list[str],
+    failure_count: int,
+) -> tuple[dict[str, object] | None, dict[str, object] | None, int]:
+    """
+    Sequentially acquire the SQLite atomic 'started' lock and validate Pydantic args.
+    Returns (immediate_result, prepared_spec, updated_failure_count).
+    """
+    exec_id = str(call.get("execution_id", ""))
+    call_id = str(call.get("call_id", ""))
+    tool_name = str(call.get("name", ""))
+    tier = str(call.get("permission_tier", "SIDE_EFFECT"))
+    raw_args = call.get("arguments")
+    args_dict = raw_args if isinstance(raw_args, dict) else {}
+    sig = str(call.get("call_signature") or compute_call_signature(tool_name, args_dict))
+    idempotency_key = f"{state['session_id']}:{exec_id}"
+    approval_status = "approved" if tier in {"SIDE_EFFECT", "WORKSPACE_WRITE"} else "not_required"
+    call_hash = compute_approval_request_hash(
+        session_id=state["session_id"],
+        thread_id=state["session_id"],
+        turn_id=state["turn_id"],
+        calls=[call],
+    )
+
+    if runtime.cancel_event.is_set():
+        return (
+            {
+                "execution_id": exec_id,
+                "call_id": call_id,
+                "name": tool_name,
+                "arguments": args_dict,
+                "iteration": current_iter,
+                "ok": False,
+                "output": {"cancelled": True},
+            },
+            None,
+            failure_count,
+        )
+
+    try:
+        await runtime.store.append_tool_audit(
+            session_id=state["session_id"],
+            turn_id=state["turn_id"],
+            approval_id=None,
+            execution_id=exec_id,
+            call_id=call_id,
+            idempotency_key=idempotency_key,
+            tool_name=tool_name,
+            permission_tier=tier,
+            event_type="execution_attempt",
+            request_hash=call_hash,
+            arguments=args_dict,
+            approval_status=approval_status,
+            execution_status="started",
+            result_summary="Execution started.",
+        )
+    except sqlite3.IntegrityError:
+        await runtime.store.reconcile_uncertain_executions(state["session_id"])
+        if sig not in failed_sigs:
+            failed_sigs.append(sig)
+        failure_count += 1
+        return (
+            {
+                "execution_id": exec_id,
+                "call_id": call_id,
+                "name": tool_name,
+                "arguments": args_dict,
+                "iteration": current_iter,
+                "ok": False,
+                "uncertain": True,
+                "output": {
+                    "uncertain": True,
+                    "error": "Duplicate or interrupted execution blocked; not retried.",
+                },
+            },
+            None,
+            failure_count,
+        )
+
+    validated_model, validated_dict, validation_err = runtime.tools.validate_arguments(
+        tool_name, args_dict
+    )
+    if validation_err or validated_model is None:
+        err_msg = validation_err or "Invalid tool arguments."
+        if sig not in failed_sigs:
+            failed_sigs.append(sig)
+        failure_count += 1
+        await runtime.store.append_tool_audit(
+            session_id=state["session_id"],
+            turn_id=state["turn_id"],
+            approval_id=None,
+            execution_id=exec_id,
+            call_id=call_id,
+            idempotency_key=idempotency_key,
+            tool_name=tool_name,
+            permission_tier=tier,
+            event_type="execution_result",
+            request_hash=call_hash,
+            arguments=args_dict,
+            approval_status=approval_status,
+            execution_status="failed",
+            result_summary=err_msg,
+        )
+        return (
+            {
+                "execution_id": exec_id,
+                "call_id": call_id,
+                "name": tool_name,
+                "arguments": args_dict,
+                "iteration": current_iter,
+                "ok": False,
+                "output": {"error": err_msg},
+            },
+            None,
+            failure_count,
+        )
+
+    registered = runtime.tools.get(tool_name)
+    assert registered is not None
+    exec_ctx = ToolExecutionContext(
+        session_id=state["session_id"],
+        turn_id=state["turn_id"],
+        execution_id=exec_id,
+        idempotency_key=idempotency_key,
+        persona_id=state["persona_id"],
+        store=runtime.store,
+        registry=runtime.registry,
+    )
+    spec: dict[str, object] = {
+        "exec_id": exec_id,
+        "call_id": call_id,
+        "tool_name": tool_name,
+        "tier": tier,
+        "sig": sig,
+        "idempotency_key": idempotency_key,
+        "approval_status": approval_status,
+        "call_hash": call_hash,
+        "validated_model": validated_model,
+        "validated_dict": validated_dict or {},
+        "exec_ctx": exec_ctx,
+        "registered": registered,
+    }
+    return None, spec, failure_count
+
+
+async def _finalize_tool_outcome(
+    spec: dict[str, object],
+    outcome: object,
+    *,
+    state: HoloGraphState,
+    runtime: GraphRuntime,
+    current_iter: int,
+    failed_sigs: list[str],
+    failure_count: int,
+) -> tuple[dict[str, object], int]:
+    exec_id = str(spec["exec_id"])
+    call_id = str(spec["call_id"])
+    tool_name = str(spec["tool_name"])
+    tier = str(spec["tier"])
+    sig = str(spec["sig"])
+    idempotency_key = str(spec["idempotency_key"])
+    approval_status = str(spec["approval_status"])
+    call_hash = str(spec["call_hash"])
+    validated_dict = spec["validated_dict"]
+    args_for_audit = validated_dict if isinstance(validated_dict, dict) else {}
+
+    if isinstance(outcome, _ToolCancelledError):
+        summary = str(outcome) or "Tool execution cancelled by user interrupt."
+        await runtime.store.append_tool_audit(
+            session_id=state["session_id"],
+            turn_id=state["turn_id"],
+            approval_id=None,
+            execution_id=exec_id,
+            call_id=call_id,
+            idempotency_key=idempotency_key,
+            tool_name=tool_name,
+            permission_tier=tier,
+            event_type="execution_result",
+            request_hash=call_hash,
+            arguments=args_for_audit,
+            approval_status=approval_status,
+            execution_status="cancelled",
+            result_summary=summary,
+        )
+        return (
+            {
+                "execution_id": exec_id,
+                "call_id": call_id,
+                "name": tool_name,
+                "arguments": args_for_audit,
+                "iteration": current_iter,
+                "ok": False,
+                "output": {"cancelled": True, "reason": summary},
+            },
+            failure_count,
+        )
+
+    if isinstance(outcome, Exception):
+        err_msg = (
+            str(outcome)
+            if isinstance(outcome, _ToolTimeoutError)
+            else f"{type(outcome).__name__}: {outcome}"
+        )
+        if sig not in failed_sigs:
+            failed_sigs.append(sig)
+        failure_count += 1
+        await runtime.store.append_tool_audit(
+            session_id=state["session_id"],
+            turn_id=state["turn_id"],
+            approval_id=None,
+            execution_id=exec_id,
+            call_id=call_id,
+            idempotency_key=idempotency_key,
+            tool_name=tool_name,
+            permission_tier=tier,
+            event_type="execution_result",
+            request_hash=call_hash,
+            arguments=args_for_audit,
+            approval_status=approval_status,
+            execution_status="failed",
+            result_summary=err_msg,
+        )
+        return (
+            {
+                "execution_id": exec_id,
+                "call_id": call_id,
+                "name": tool_name,
+                "arguments": args_for_audit,
+                "iteration": current_iter,
+                "ok": False,
+                "output": {"error": err_msg},
+            },
+            failure_count,
+        )
+
+    output_dict = outcome if isinstance(outcome, dict) else {"result": outcome}
+    final_status = "cancelled" if runtime.cancel_event.is_set() else "succeeded"
+    summary = json.dumps(output_dict, ensure_ascii=False)
+    await runtime.store.append_tool_audit(
+        session_id=state["session_id"],
+        turn_id=state["turn_id"],
+        approval_id=None,
+        execution_id=exec_id,
+        call_id=call_id,
+        idempotency_key=idempotency_key,
+        tool_name=tool_name,
+        permission_tier=tier,
+        event_type="execution_result",
+        request_hash=call_hash,
+        arguments=args_for_audit,
+        approval_status=approval_status,
+        execution_status=final_status,
+        result_summary=summary,
+    )
+    return (
+        {
+            "execution_id": exec_id,
+            "call_id": call_id,
+            "name": tool_name,
+            "arguments": args_for_audit,
+            "iteration": current_iter,
+            "ok": final_status == "succeeded",
+            "output": output_dict,
+        },
+        failure_count,
+    )
+
+
 async def tool_execute_node(
     state: HoloGraphState,
     config: RunnableConfig,
 ) -> dict[str, object]:
-    """Execute allowlisted Pydantic-validated tools with atomic crash-safe audit lock."""
+    """
+    Execute allowlisted Pydantic-validated tools with atomic SQLite audit locks,
+    cancel-safe per-tool timeouts, and bounded concurrency for READ_ONLY batches.
+    """
     runtime = _get_runtime(config)
     calls = state.get("pending_tool_calls", [])
     results = list(state.get("tool_results", []))
+    failed_sigs = list(state.get("failed_signatures", []))
+    failure_count = int(state.get("failure_count", 0))
     current_iter = state.get("tool_iteration", 0)
 
     if runtime.tools.requires_approval(calls) and state.get("approval_decision") != "approved":
         raise RuntimeError("Blocked unapproved SIDE_EFFECT tool execution.")
 
-    for call in calls:
-        exec_id = str(call.get("execution_id", ""))
-        call_id = str(call.get("call_id", ""))
-        tool_name = str(call.get("name", ""))
-        tier = str(call.get("permission_tier", "SIDE_EFFECT"))
-        raw_args = call.get("arguments")
-        args_dict = raw_args if isinstance(raw_args, dict) else {}
-        idempotency_key = f"{state['session_id']}:{exec_id}"
-        approval_status = (
-            "approved" if tier in {"SIDE_EFFECT", "WORKSPACE_WRITE"} else "not_required"
-        )
-        call_hash = compute_approval_request_hash(
-            session_id=state["session_id"],
-            thread_id=state["session_id"],
-            turn_id=state["turn_id"],
-            calls=[call],
-        )
+    is_concurrent_read_only = (
+        not runtime.tools.requires_approval(calls) and len(calls) > 1
+    )
 
-        if runtime.cancel_event.is_set():
-            results.append(
-                {
-                    "execution_id": exec_id,
-                    "call_id": call_id,
-                    "name": tool_name,
-                    "arguments": args_dict,
-                    "iteration": current_iter,
-                    "ok": False,
-                    "output": {"cancelled": True},
-                }
+    if is_concurrent_read_only:
+        prepared_entries: list[tuple[dict[str, object] | None, dict[str, object] | None]] = []
+        for call in calls:
+            imm_res, spec, failure_count = await _prepare_tool_execution(
+                call,
+                state=state,
+                runtime=runtime,
+                current_iter=current_iter,
+                failed_sigs=failed_sigs,
+                failure_count=failure_count,
             )
+            prepared_entries.append((imm_res, spec))
+
+        sem = asyncio.Semaphore(MAX_READ_ONLY_CONCURRENCY)
+
+        async def _run_bounded(spec: dict[str, object]) -> object:
+            registered = spec["registered"]
+            exec_ctx = spec["exec_ctx"]
+            assert isinstance(exec_ctx, ToolExecutionContext)
+            async with sem:
+                try:
+                    return await _run_handler_with_cancel_and_timeout(
+                        registered.handler,  # type: ignore[attr-defined]
+                        spec["validated_model"],
+                        exec_ctx,
+                        runtime.cancel_event,
+                        float(registered.schema.timeout_seconds),  # type: ignore[attr-defined]
+                    )
+                except Exception as exc:
+                    return exc
+
+        ready_indices = [idx for idx, (_, spec) in enumerate(prepared_entries) if spec is not None]
+        outcomes_by_idx: dict[int, object] = {}
+        if ready_indices:
+            gathered = await asyncio.gather(
+                *(_run_bounded(prepared_entries[idx][1]) for idx in ready_indices)  # type: ignore[arg-type]
+            )
+            for idx, outcome in zip(ready_indices, gathered, strict=True):
+                outcomes_by_idx[idx] = outcome
+
+        for idx, (imm_res, spec) in enumerate(prepared_entries):
+            if imm_res is not None:
+                results.append(imm_res)
+                continue
+            assert spec is not None
+            entry_res, failure_count = await _finalize_tool_outcome(
+                spec,
+                outcomes_by_idx[idx],
+                state=state,
+                runtime=runtime,
+                current_iter=current_iter,
+                failed_sigs=failed_sigs,
+                failure_count=failure_count,
+            )
+            results.append(entry_res)
+    else:
+        for call in calls:
+            imm_res, spec, failure_count = await _prepare_tool_execution(
+                call,
+                state=state,
+                runtime=runtime,
+                current_iter=current_iter,
+                failed_sigs=failed_sigs,
+                failure_count=failure_count,
+            )
+            if imm_res is not None:
+                results.append(imm_res)
+                continue
+            assert spec is not None
+            registered = spec["registered"]
+            exec_ctx = spec["exec_ctx"]
+            assert isinstance(exec_ctx, ToolExecutionContext)
+            try:
+                outcome: object = await _run_handler_with_cancel_and_timeout(
+                    registered.handler,  # type: ignore[attr-defined]
+                    spec["validated_model"],
+                    exec_ctx,
+                    runtime.cancel_event,
+                    float(registered.schema.timeout_seconds),  # type: ignore[attr-defined]
+                )
+            except Exception as exc:
+                outcome = exc
+
+            entry_res, failure_count = await _finalize_tool_outcome(
+                spec,
+                outcome,
+                state=state,
+                runtime=runtime,
+                current_iter=current_iter,
+                failed_sigs=failed_sigs,
+                failure_count=failure_count,
+            )
+            results.append(entry_res)
+
+    force_final = failure_count >= MAX_TOOL_FAILURES_PER_TURN
+    step_updates: dict[str, str] = {}
+    batch_exec_ids = {str(c.get("execution_id", "")) for c in calls}
+    for res in results:
+        eid = str(res.get("execution_id", ""))
+        if eid not in batch_exec_ids:
             continue
+        out = res.get("output")
+        if res.get("ok"):
+            step_updates[eid] = "succeeded"
+        elif isinstance(out, dict) and out.get("cancelled"):
+            step_updates[eid] = "cancelled"
+        else:
+            step_updates[eid] = "failed"
 
-        # Atomic lock row BEFORE execution (blocks replay / retry duplicates cleanly)
-        try:
-            await runtime.store.append_tool_audit(
-                session_id=state["session_id"],
-                turn_id=state["turn_id"],
-                approval_id=None,
-                execution_id=exec_id,
-                call_id=call_id,
-                idempotency_key=idempotency_key,
-                tool_name=tool_name,
-                permission_tier=tier,
-                event_type="execution_attempt",
-                request_hash=call_hash,
-                arguments=args_dict,
-                approval_status=approval_status,
-                execution_status="started",
-                result_summary="Execution started.",
-            )
-        except sqlite3.IntegrityError:
-            await runtime.store.reconcile_uncertain_executions(state["session_id"])
-            results.append(
-                {
-                    "execution_id": exec_id,
-                    "call_id": call_id,
-                    "name": tool_name,
-                    "arguments": args_dict,
-                    "iteration": current_iter,
-                    "ok": False,
-                    "uncertain": True,
-                    "output": {
-                        "uncertain": True,
-                        "error": "Duplicate or interrupted execution blocked; not retried.",
-                    },
-                }
-            )
-            continue
-
-        validated_model, validated_dict, validation_err = runtime.tools.validate_arguments(
-            tool_name, args_dict
-        )
-        if validation_err or validated_model is None:
-            err_msg = validation_err or "Invalid tool arguments."
-            await runtime.store.append_tool_audit(
-                session_id=state["session_id"],
-                turn_id=state["turn_id"],
-                approval_id=None,
-                execution_id=exec_id,
-                call_id=call_id,
-                idempotency_key=idempotency_key,
-                tool_name=tool_name,
-                permission_tier=tier,
-                event_type="execution_result",
-                request_hash=call_hash,
-                arguments=args_dict,
-                approval_status=approval_status,
-                execution_status="failed",
-                result_summary=err_msg,
-            )
-            results.append(
-                {
-                    "execution_id": exec_id,
-                    "call_id": call_id,
-                    "name": tool_name,
-                    "arguments": args_dict,
-                    "iteration": current_iter,
-                    "ok": False,
-                    "output": {"error": err_msg},
-                }
-            )
-            continue
-
-        registered = runtime.tools.get(tool_name)
-        assert registered is not None
-        exec_ctx = ToolExecutionContext(
-            session_id=state["session_id"],
-            turn_id=state["turn_id"],
-            execution_id=exec_id,
-            idempotency_key=idempotency_key,
-            persona_id=state["persona_id"],
-            store=runtime.store,
-            registry=runtime.registry,
-        )
-
-        try:
-            output = await registered.handler(validated_model, exec_ctx)
-            final_status = "cancelled" if runtime.cancel_event.is_set() else "succeeded"
-            summary = json.dumps(output, ensure_ascii=False)
-            await runtime.store.append_tool_audit(
-                session_id=state["session_id"],
-                turn_id=state["turn_id"],
-                approval_id=None,
-                execution_id=exec_id,
-                call_id=call_id,
-                idempotency_key=idempotency_key,
-                tool_name=tool_name,
-                permission_tier=tier,
-                event_type="execution_result",
-                request_hash=call_hash,
-                arguments=validated_dict or {},
-                approval_status=approval_status,
-                execution_status=final_status,
-                result_summary=summary,
-            )
-            results.append(
-                {
-                    "execution_id": exec_id,
-                    "call_id": call_id,
-                    "name": tool_name,
-                    "arguments": validated_dict or {},
-                    "iteration": current_iter,
-                    "ok": final_status == "succeeded",
-                    "output": output,
-                }
-            )
-        except Exception as exc:
-            err_msg = f"{type(exc).__name__}: {exc}"
-            await runtime.store.append_tool_audit(
-                session_id=state["session_id"],
-                turn_id=state["turn_id"],
-                approval_id=None,
-                execution_id=exec_id,
-                call_id=call_id,
-                idempotency_key=idempotency_key,
-                tool_name=tool_name,
-                permission_tier=tier,
-                event_type="execution_result",
-                request_hash=call_hash,
-                arguments=validated_dict or {},
-                approval_status=approval_status,
-                execution_status="failed",
-                result_summary=err_msg,
-            )
-            results.append(
-                {
-                    "execution_id": exec_id,
-                    "call_id": call_id,
-                    "name": tool_name,
-                    "arguments": validated_dict or {},
-                    "iteration": current_iter,
-                    "ok": False,
-                    "output": {"error": err_msg},
-                }
-            )
+    interrupted_now = runtime.cancel_event.is_set()
+    next_progress = _build_task_progress(
+        state.get("task_progress"),
+        hop=current_iter + 1,
+        status=(
+            "interrupted"
+            if interrupted_now
+            else ("loop_prevented" if force_final else "synthesizing")
+        ),
+        stop_reason=(
+            "interrupted"
+            if interrupted_now
+            else ("Tool failure limit reached for this turn." if force_final else None)
+        ),
+        step_status_updates=step_updates,
+    )
+    _maybe_emit_progress(
+        runtime,
+        provider=state.get("active_provider", "mock"),
+        emotion=state.get("emotion", "neutral"),
+        intensity=state.get("intensity", 0.75),
+        payload=next_progress,
+    )
 
     return {
         "pending_tool_calls": [],
         "tool_results": results,
         "approval_decision": None,
         "tool_iteration": current_iter + 1,
+        "failed_signatures": failed_sigs,
+        "failure_count": failure_count,
+        "force_final_response": force_final,
+        "final_response_reason": (
+            "Tool failure limit reached for this turn." if force_final else None
+        ),
+        "was_interrupted": interrupted_now,
+        "task_progress": next_progress,
     }
 
 
+def _route_after_execute(state: HoloGraphState) -> Literal["companion_node", "__end__"]:
+    if state.get("was_interrupted"):
+        return "__end__"
+    return "companion_node"
+
+
 def build_companion_graph(checkpointer: AsyncSqliteSaver):
-    """Compile the Phase L2 four-node LangGraph companion workflow."""
+    """Compile the Phase L3 LangGraph companion workflow."""
     graph = StateGraph(HoloGraphState)
     graph.add_node("context_load_node", context_load_node)
     graph.add_node("companion_node", companion_node)
+    graph.add_node("tool_dispatch_node", tool_dispatch_node)
     graph.add_node("tool_approval_node", tool_approval_node)
     graph.add_node("tool_execute_node", tool_execute_node)
 
@@ -712,9 +1486,17 @@ def build_companion_graph(checkpointer: AsyncSqliteSaver):
         "companion_node",
         _route_after_companion,
         {
+            "tool_dispatch_node": "tool_dispatch_node",
+            "__end__": END,
+        },
+    )
+    graph.add_conditional_edges(
+        "tool_dispatch_node",
+        _route_after_dispatch,
+        {
             "tool_approval_node": "tool_approval_node",
             "tool_execute_node": "tool_execute_node",
-            "__end__": END,
+            "companion_node": "companion_node",
         },
     )
     graph.add_conditional_edges(
@@ -726,7 +1508,14 @@ def build_companion_graph(checkpointer: AsyncSqliteSaver):
             "__end__": END,
         },
     )
-    graph.add_edge("tool_execute_node", "companion_node")
+    graph.add_conditional_edges(
+        "tool_execute_node",
+        _route_after_execute,
+        {
+            "companion_node": "companion_node",
+            "__end__": END,
+        },
+    )
     return graph.compile(checkpointer=checkpointer)
 
 
@@ -967,6 +1756,7 @@ class HoloCompanionOrchestrator:
         user_text: str,
         cancel_event: asyncio.Event,
         persona_id: str | None = None,
+        include_progress: bool = False,
     ) -> AsyncIterator[TurnEvent]:
         # Supersede any stale paused approval on this thread BEFORE starting new turn
         await self.resolve_pending_interrupt(
@@ -1006,6 +1796,7 @@ class HoloCompanionOrchestrator:
                     registry=self.registry,
                     tools=self.tools,
                     cancel_event=cancel_event,
+                    emit_progress=include_progress,
                 ),
             }
         }
@@ -1046,6 +1837,7 @@ class HoloCompanionOrchestrator:
         call_id: str,
         approved: bool,
         cancel_event: asyncio.Event,
+        include_progress: bool = False,
     ) -> AsyncIterator[TurnEvent]:
         """
         Validate client approval against server-owned WS session_id + SQLite checkpoint
@@ -1112,6 +1904,7 @@ class HoloCompanionOrchestrator:
                         registry=self.registry,
                         tools=self.tools,
                         cancel_event=cancel_event,
+                        emit_progress=include_progress,
                     ),
                 }
             }

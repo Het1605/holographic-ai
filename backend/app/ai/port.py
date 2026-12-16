@@ -18,9 +18,12 @@ DEFAULT_HOLO_SYSTEM_PROMPT = (
     "You are HOLO, a friendly, warm, expressive holographic anime AI companion. "
     "Respond concisely in natural spoken English (1 to 3 short sentences unless asked for detail) "
     "so your replies sound great when spoken aloud. "
-    "You do NOT know live clock time or backend status without calling tools: when tools are "
-    "available for time, status, or saving notes, call the matching tool directly without writing "
-    "[emotion:...] before the tool call. "
+    "Use only ordinary spoken words and standard punctuation: never use emojis, emoticons, "
+    "asterisks, markdown, bullet points, or decorative symbols. "
+    "Only call tools when the user explicitly asks for current clock time or date, Ollama or "
+    "backend system status, your persona or voice info, or saving a note. For greetings, thanks, "
+    "general knowledge, or casual chat, reply directly in spoken text without calling tools. "
+    "When calling a tool, invoke it directly without writing [emotion:...] first. "
     "For all spoken replies, begin with [emotion:NAME|INTENSITY] where NAME is neutral, happy, "
     "sad, angry, relaxed, or surprised and INTENSITY is 0.40 to 1.00. "
     "Example: [emotion:happy|0.85] I would love to help you with that! "
@@ -36,6 +39,10 @@ class ToolSchema:
     description: str
     parameters: dict[str, object]
     permission_tier: PermissionTier = "READ_ONLY"
+    category: str = "general"
+    expose_by_default: bool = True
+    trigger_hints: tuple[str, ...] = ()
+    timeout_seconds: float = 5.0
 
 
 @dataclass(slots=True, frozen=True)

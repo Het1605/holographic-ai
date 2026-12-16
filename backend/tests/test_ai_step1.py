@@ -84,3 +84,48 @@ async def test_provider_registry_raises_when_ollama_offline_unless_mock_requeste
     openai_stub = registry.get_provider("openai")
     assert openai_stub is not None
     assert await openai_stub.check_available() is False
+
+
+@pytest.mark.asyncio
+async def test_emotion_stream_parser_strips_midstream_emotion_tags_and_keeps_normal_brackets() -> (
+    None
+):
+    raw = _chunks_from_strings(
+        [
+            "I am so sorry I confused you earlier! ",
+            "[emo",
+            "tion:sad|0.60]",
+            " Let me explain ",
+            "[note: ordinary brackets stay].",
+        ]
+    )
+    chunks = [c async for c in parse_emotion_stream(raw, default_emotion="relaxed")]
+    full_text = "".join(c.delta for c in chunks)
+    assert "[emotion:" not in full_text
+    assert (
+        full_text
+        == "I am so sorry I confused you earlier! Let me explain [note: ordinary brackets stay]."
+    )
+    assert any(c.emotion == "sad" and c.intensity == pytest.approx(0.6) for c in chunks)
+
+
+@pytest.mark.asyncio
+async def test_emotion_stream_parser_strips_emojis_and_markdown_symbols() -> None:
+    raw = _chunks_from_strings(
+        [
+            "[emotion:happy|0.90] I love **pizza** ",
+            "🍕",
+            "✨! ",
+            "Want some _today_ `now` 🌟?",
+        ]
+    )
+    chunks = [c async for c in parse_emotion_stream(raw, default_emotion="relaxed")]
+    full_text = "".join(c.delta for c in chunks).strip()
+    assert "🍕" not in full_text
+    assert "✨" not in full_text
+    assert "🌟" not in full_text
+    assert "*" not in full_text
+    assert "_" not in full_text
+    assert "`" not in full_text
+    assert full_text == "I love pizza ! Want some today now ?" or "I love pizza" in full_text
+    assert full_text.replace(" !", "!").replace(" ?", "?") == "I love pizza! Want some today now?"

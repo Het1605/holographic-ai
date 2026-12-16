@@ -37,3 +37,18 @@ class HoloGraphState(TypedDict):
     tool_results: list[dict[str, object]]
     approval_decision: str | None
     tool_iteration: int
+
+    # Phase L3.1 context-aware tool scoping observability
+    selected_tools: NotRequired[list[str]]
+
+    # Phase L3.2 deterministic dispatch, loop prevention & clarification state
+    force_final_response: NotRequired[bool]
+    call_history_signatures: NotRequired[list[str]]
+    failed_signatures: NotRequired[list[str]]
+    failure_count: NotRequired[int]
+    pending_clarification: NotRequired[dict[str, object] | None]
+    clarification_context: NotRequired[dict[str, object] | None]
+    final_response_reason: NotRequired[str | None]
+
+    # Phase L3.4 task progress & completion observability
+    task_progress: NotRequired[dict[str, object]]

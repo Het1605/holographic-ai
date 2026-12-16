@@ -69,6 +69,20 @@ class MockAIProvider:
 
             if isinstance(parsed, dict) and parsed.get("denied"):
                 return "[emotion:relaxed|0.72] Understood, I have cancelled that action for you."
+            if isinstance(parsed, dict) and parsed.get("clarification_needed"):
+                missing = parsed.get("missing_fields") or []
+                detail = (
+                    ", ".join(str(f) for f in missing) if isinstance(missing, list) else "details"
+                )
+                return (
+                    f"[emotion:relaxed|0.74] Could you clarify what {detail or 'details'} "
+                    "you would like me to use?"
+                )
+            if isinstance(parsed, dict) and parsed.get("loop_prevented"):
+                return (
+                    "[emotion:relaxed|0.70] I stopped retrying that identical tool step "
+                    "automatically. Let me know how you would like to proceed."
+                )
             if isinstance(parsed, dict) and parsed.get("uncertain"):
                 return (
                     "[emotion:sad|0.65] That operation's status is uncertain after an "

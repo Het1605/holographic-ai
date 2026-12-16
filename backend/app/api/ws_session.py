@@ -124,6 +124,8 @@ async def websocket_session(websocket: WebSocket) -> None:
                     )
                 elif evt.kind == "approval_request" and evt.approval_payload is not None:
                     await safe_send("tool.approval_request", turn_id, evt.approval_payload)
+                elif evt.kind == "progress" and evt.progress_payload is not None:
+                    await safe_send("orchestration.progress", turn_id, evt.progress_payload)
                 elif evt.kind == "awaiting_approval":
                     await safe_send(
                         "avatar.directive",
@@ -248,6 +250,7 @@ async def websocket_session(websocket: WebSocket) -> None:
                     user_text=prompt,
                     cancel_event=cancel_ev,
                     persona_id=persona_id,
+                    include_progress=True,
                 )
                 active_task = asyncio.create_task(emit_event_stream(turn_id, stream))
 
@@ -278,6 +281,7 @@ async def websocket_session(websocket: WebSocket) -> None:
                     call_id=call_id,
                     approved=raw_approved,
                     cancel_event=cancel_ev,
+                    include_progress=True,
                 )
                 active_task = asyncio.create_task(emit_event_stream(turn_id, stream))
 

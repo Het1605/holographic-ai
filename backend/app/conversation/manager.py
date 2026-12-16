@@ -31,6 +31,7 @@ class ConversationManager:
             tools=tools or create_default_tool_registry(),
         )
         self._session_locks: dict[str, asyncio.Lock] = {}
+        self._active_turns = 0
 
     def _lock_for(self, session_id: str) -> asyncio.Lock:
         lock = self._session_locks.get(session_id)
@@ -46,11 +47,21 @@ class ConversationManager:
         await self.orchestrator.aclose()
 
     async def warmup_primary(self) -> bool:
+        if self._active_turns > 0:
+            return False
         if self.registry.active_provider_name != "ollama":
             return False
         if not await self.registry.ollama.check_available():
             return False
-        return await self.registry.ollama.warmup(self.registry.active_model)
+        if self._active_turns > 0:
+            return False
+        persona = await self.store.get_persona("holo-default")
+        core_tools = self.orchestrator.tools.list_core_schemas()
+        return await self.registry.ollama.warmup(
+            self.registry.active_model,
+            system_prompt=persona.system_prompt if persona is not None else None,
+            tools=core_tools,
+        )
 
     async def inspect_pending_approval(
         self,
@@ -75,16 +86,22 @@ class ConversationManager:
         user_text: str,
         cancel_event: asyncio.Event,
         persona_id: str | None = None,
+        include_progress: bool = False,
     ) -> AsyncIterator[TurnEvent]:
-        async with self._lock_for(session_id):
-            async for evt in self.orchestrator.run_turn(
-                session_id=session_id,
-                turn_id=turn_id,
-                user_text=user_text,
-                cancel_event=cancel_event,
-                persona_id=persona_id,
-            ):
-                yield evt
+        self._active_turns += 1
+        try:
+            async with self._lock_for(session_id):
+                async for evt in self.orchestrator.run_turn(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    user_text=user_text,
+                    cancel_event=cancel_event,
+                    persona_id=persona_id,
+                    include_progress=include_progress,
+                ):
+                    yield evt
+        finally:
+            self._active_turns = max(0, self._active_turns - 1)
 
     async def resume_tool_approval(
         self,
@@ -94,16 +111,22 @@ class ConversationManager:
         call_id: str,
         approved: bool,
         cancel_event: asyncio.Event,
+        include_progress: bool = False,
     ) -> AsyncIterator[TurnEvent]:
-        async with self._lock_for(session_id):
-            async for evt in self.orchestrator.resume_approval(
-                session_id=session_id,
-                approval_id=approval_id,
-                call_id=call_id,
-                approved=approved,
-                cancel_event=cancel_event,
-            ):
-                yield evt
+        self._active_turns += 1
+        try:
+            async with self._lock_for(session_id):
+                async for evt in self.orchestrator.resume_approval(
+                    session_id=session_id,
+                    approval_id=approval_id,
+                    call_id=call_id,
+                    approved=approved,
+                    cancel_event=cancel_event,
+                    include_progress=include_progress,
+                ):
+                    yield evt
+        finally:
+            self._active_turns = max(0, self._active_turns - 1)
 
 
 conversation_manager = ConversationManager()
